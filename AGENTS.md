@@ -1,5 +1,657 @@
 # Repository memory
 
+- 2026-11-25: AGNOS updater imports application -> HARDWARE -> TiciLPA ->
+  serial before the full runtime bootstrap. Missing pyserial therefore blocks
+  the update UI. Prepare the bundled pure-Python pyserial before agnos_init;
+  retain full native bootstrap after OS initialization. Required-package failure
+  enters existing startup recovery. Real isolated-venv/Bash call-site tests
+  reproduce two baseline failures and verify offline repair, installed reuse and
+  failed-install recovery. Related local run54pass; one pre-existing offline
+  inventory test fails because bundled idna3.11 is absent from current uv.lock
+  (3.19). Add installer tests to native startup CI. No live device installation
+  or physical OS update test.
+
+- 2026-11-23: Preserve fresh original camera 0x161 lane display states only on
+  real PV5. Keep departure/BSD/boundary, green availability and trailer policy;
+  stock orange beats availability. Accept DBC 0/1/2/4/6 plus observed8, with
+  per-side legacy fallback. Use controller time for250ms expiry even with no
+  CAN traffic; reject wrong-source/template, invalid, ambiguous or older data.
+  No lane-control/paint-color inference, geometry, schema or other-car change.
+  Local729 checks pass,2native skips. Recorded-input sender comparison covers
+  21602 packets across10 segments with display0/1:19204 non-PV5 packets exactly
+  match baseline. PV5 preserves125 dashed packets per setting, retaining706
+  higher-priority sides. No live vehicle writes or physical display validation.
+
+- 2026-11-22: Route1209/10 on77dd33357a reproduces native ATC right-lamp
+  feedback being suppressed by Kick's display-only mask, followed by valid
+  front-gap cancellation. Preserve isolation and add a request-bound200ms
+  permission only for admitted high-speed TBT; revoke on cancellation/handover.
+  Real lamp, independent neutral lever and ordinary lane admission still apply.
+  No longer flash duration or relaxed gap/BSD gates. Max setting2000m; explicit
+  fresh motorway/expressway uses selected distance, other/unknown roads cap500m.
+  Stored400m remains400m. Recorded-input comparison first admits lane change at
+  segment+6.720s versus no baseline initiation in that request; no physical or
+  closed-loop completion claim.1562 local checks pass,2skip/26Linux-native
+  safety deselected,25Wiki checks pass. Native CI follows publication. No device
+  writes. See docs/atc_native_lane_20261122.md; private evidence in task
+  work/log1209 (full rlog/qcamera SHA-matched to read-only vehicle originals).
+  Published bd6e537 passes Linux signal, Jetson, docs and Wiki CI. Correct the
+  web catalog test's obsolete500m expectation;31web checks pass locally.
+
+- 2026-11-21: Latest I5PE drives1206/1207 add24 full rlogs+qcamera,48 SHA-matched
+  files, read-only retrieval on3d43de5ca6. All28 requests have SPAS and raw lamp
+  response, observation-to-lamp503..651ms/mean576. Each repeats unanswered APRK
+  400ms wait. Mode1 caches failed probe60s without renewal while stock/ownership
+  remain healthy; new ACK, stale stock, lost ownership, settings/clock/expiry
+  invalidate. Mode0 and Panda synchronization/driver guards unchanged. Exact
+  controller simulation with recorded request windows saves400ms on16/28,
+  mean228.6ms; physical improvement unmeasured. Bound confirmed blocked turn peak
+  to0.3s/5deg with current torque/yaw; clear on admitted growth/release/opposite/
+  curve/invalid. Existing2s rearm/1s-dark remain. Entire491segments/62routes/
+  550793inputs: native434->436, delayed410ms433->435, external435->437; twoadded,
+  no removed/changed existing requests. Recover1207/10+0.206 right, stilllate;
+  added118a/10 lacksvideo/delayedholdclipped. Reject broader rearm/growth causing
+  loss or748ms delay. Busy/narrow-model/stale-input misses remain; no zero-false
+  rate claim.1238localpass/9skip, two baseline reproductions pass. Full controller
+  regression also reproduces/fixes disabled-idle cache cleanup. No device
+  writes/actuation. Private scratch2026-11-21-indicator-fixes/INDEX.md and updated
+  replay review. CI follows publication.
+
+- 2026-11-20: Owner requests internal CD210 again after disliking Cheddar.
+  Restore exact60792584B/f73a9e535523 ONNX, vendored compile_modeld and ordinary
+  ModelState together; Carrot Web fixed name is CD210. External eGPU/Jetson
+  selections/pins unchanged. Retain isolated Cheddar tools only for explicit
+  experiments. Existing startup tree stamp/SCons dependencies rebuild the
+  internal artifact. Local272Python+4web checks pass; Linux full build now
+  exercises actual CD210 warmup, both camera warps, catch-up and history reset.
+  Full native CI follows publication. No live vehicle installation in this task.
+  Earlier Cheddar timing success did not establish preferred driving behavior.
+
+- 2026-11-20: Sonata565c34a74e40b91d uploads464/0..1 and466/0..2 on
+  a9811adce contain persistent CAN faults, not a UI crash.464 selects classic
+  SONATA;466 selects SONATA_2024 with recorded HDA2=0/CameraSCC=0. Physical
+  ECAN is bus1 (0x100/32,0x1AA/16,0x1CF/8); LKAS_ALT0x110 is on bus2.
+  Enabling HDA2 alone retains this platform's inherited CameraSCC flag and
+  still waits for SCC_CONTROL/LFAHDA_CLUSTER on the wrong bus. Normalize the
+  existing HDA2+CameraSCC0 selection to stock SCC before deriving capabilities,
+  safety and longitudinal policy; explicit CameraSCC modes remain unchanged.
+  Current36 CAN-FD platforms x eight setting combinations reproduce one old
+  failure (Sonata HDA2 stock), all pass corrected.745 related local checks pass.
+  Full CarState/parser replay of five complete rlogs, with parser registration
+  clock aligned to recorded time, has23339/23339 valid samples after the initial
+  five seconds per route; recorded configurations have23339 invalid. This is
+  receive-path replay, not ECU acceptance, physical driving or a live fix.
+  Vehicle still needs Sonata2024 selection/HDA2 enabled and restart; no Params
+  or device writes performed. Private evidence shares tesla-startup scratch.
+
+- 2026-11-20: Latest-labelled wip device edb4204468f19127 (unidentified, not
+  confirmed Tesla) repeatedly exits UI1 on lazy reboot/signal_mode imports;
+  tmux diagnostics also cannot import egpu_diagnostics. All helpers are tracked
+  in ad0943; mismatched traceback source supports runtime/checkout inconsistency,
+  but its cause is unproven. Load these stdlib-only helpers with their callers
+  during startup, preserving setting reads and reboot/diagnostic behavior.
+  Four isolated caller paths reproduce missing/replaced-helper failure before
+  correction and pass afterward (eight cases); no blanket exception suppression.
+  This prevents those late imports, not arbitrary damaged installations. No
+  reporter device writes or physical recovery proof. Evidence in private
+  .analysis/scratch/2026-11-20-tesla-startup/INDEX.md.
+
+- 2026-11-20: Merge PR583 alternate 8-byte0x4B8 PROLONG navigation receiver.
+  Owner requests data-based support across Hyundai/Kia/Genesis CAN-FD, including
+  EV4/PV5 optional reception, with no GV80 fingerprint gate. Share the existing
+  profile policy; retain route/PV5 warning requirements and settings. Exact-length
+  admission rejects unrelated same-address payloads; consume primary/alternate
+  profiles in timestamp order. Original PR reproduces wrong-length false bump,
+  older alternate overwriting newer zone, and EV4 exclusion; final tests pass.
+  Scan58 retained GV80-folder logs:141 physical-bus profiles in15segments/two
+  GV80s; one log lacks carParams. Navigation-component replay65segments/34routes/
+  352327 recorded carState inputs, four modes:50 no-alternate segments unchanged;
+  alternate path exactly matches baseline with address remapped4B8->4BE.
+  Replay selects the observed navigation bus/format independently of unrecorded
+  harness Params, initializes each segment, and fixes recorded speed. It is not
+  whole-controller, physical deceleration, or harness-installation validation.
+  549 local related checks,25Wiki tests and DBC generation parity pass. CI/NAS
+  automatic deployment follow publication. No vehicle writes. Private evidence
+  .analysis/scratch/2026-11-20-pr583/INDEX.md.
+
+- 2026-11-20: Owner removes manual left OEM centre-line/marking and right2.5m
+  road-edge admission gates. Model/Tesla policy and automatic-steering isolation
+  retained. Short<=2s returned/relabelled manual attempt can seed independently
+  confirmed same-side turn within3s at10kmh+; fresh opposite boundary approach
+  can rearm after1s dark. Driver/input cancellation never seeds recovery.
+  Entire retained467segments/60routes/523934inputs against34ce0aa171: native
+  365->406, delayed410ms364->405, external366->407;42added/1removed/12changed.
+  Recover11f1/1 next right turn and11d5/3 opposite request;1186/3 turn245mslater.
+  Do not claim zero regression:118a/9 model turn absent under retained isolation;
+  five matched holds shorter, three at recorded lever/changed echo timing,
+  two boundary-return.17added events have sampled video,25unavailable; parked-car
+  avoidance is also admitted, so false-indication rate unproven.1196localpass/
+  9platformskip and25Wiki tests. No vehicle writes/physical proof. CI follows
+  publication. Details docs/indicator_replay_20261114.md and private scratch
+  2026-11-20-manual-indicator-fix/INDEX.md.
+
+- 2026-11-19 late: Owner explicitly requests Jetson-first Fairy Tale testing
+  from ONNX despite official AMD PKL still404; Jetson does not depend on PKL.
+  Owner authorizes reboot/temporary Jetson stop while Park/zero/disabled, then
+  imposes~5min departure cutoff. Orin Nano8GB/MAXN_SUPER, signedN16 host0cb67d46.
+  Fresh vehicle guard and bounded service-restoring supervisor stop inference;
+  original host builds hash-verifiedbc125a ONNX in private scratch. NvMap error12
+  warning occurs, but timing cache and534724608B staged engine prove builder
+  reached plan serialization/write. Repeated SSH heartbeat banner timeout then
+  triggers guard kill; no complete atomic plan or inference timing. Do not infer
+  fatal model incompatibility/OOM-killer cause from warning alone. Original N16
+  service restored, commaactive/ready/error-empty verified; selection/pins unchanged.
+  Removed incomplete1300859716B temp directory after process check. Retain ONNX,
+  spec/timing cache/log in /opt/carrot-jetlink/fairy-test-20261119 for next session.
+  Offline harness uses persistent SSH heartbeat with same4s expiry; not yet device
+  tested. No more device work after cutoff. Hold catalog until native comparison
+  passes; Jetson-only entry must not advertise unavailable eGPU support.
+  Evidence private scratch2026-11-19-fairy-tale and updated review doc.
+
+- 2026-11-19 evening: Owner reconnects comma and authorizes actual Cheddar
+  installation plus PR39415 review. Offroad clean tracked checkout fast-forwards
+  a9811adce->93c5c6afaf, normal reboot/fresh QCOM SCons build succeeds; installed
+  worker passes both camera sizes, changed input/catch-up/reset. Owner READY,
+  real1344x760 cameras/core7/FIFO54. Initial1398 live frames mean34.30/max44.97,
+  no gaps or invalid pose/odometry. Explicit Park/zero/inactive guarded45s
+  Jetlink daemon pause: stable Cheddar820frames mean34.32/max45.21/zeroover50,
+  valid outputs/odometry/pose. Deliberate timeout207.41ms causes3-frame gap and
+  one invalid odometry; pose valid/no sampled alert. Resume watchdog/finally
+  restore daemon; N16 returns~10s later,1406frames mean41.43/max50.03/oneover50,
+  all valid. Existing N16 remains active; Cheddar internal fallback retained.
+  No model-selection/control Params changes, road/thermal validation. Recovered
+  raw evidence and hash-matched scratch bundle/warp; exact unused5319-file
+  scratch directory removed, live mmap/runtime retained. Previous final full
+  build/model/Jetson/docs CI pass. PR39415 only changes external PKL, sameec91b74
+  runtime; configured official LFS returns404 for16882f.../764592225B twice.
+  Official Fairy Tale ONNXbc125a.../766137036B hash/checker pass; Light speed2
+  contract/slices exact,40CPU recurrent frames finite/parser/cereal pass.
+  No NAV inputs. Official Chestnut60samples mean39.39/max39.92, not own hardware.
+  Hold Fairy catalog/pins until exact PKL and native external validation.
+  See docs/fairy_tale_model_review_20261119.md, updated Cheddar review and
+  private scratch2026-11-19-cheddar-install and2026-11-19-fairy-tale.
+
+- 2026-11-19: Owner requests official-condition Cheddar comparison and runtime
+  integration, permitting CD210 replacement. Same offroad TICI, core7/FIFO54,
+  performance governors/1689600kHz and GPU IRQ7: 500 synthetic full-image calls
+  CD21021.62ms/p9521.96/max22.19, official Cheddar31.12/31.33/31.63,
+  integrated worker32.59/32.80/32.91; all zero over50ms. Worker confirms affinity
+  and priority. Reset first output and two150-frame changing-image/desire runs
+  match exactly. Power/IRQ restoration read back after timing tests. Isolate
+  exact ec91b74 runtime in the internal worker/compiler; resident state aliases,
+  compiled transfers and acknowledged reset preserve fallback/warmup semantics.
+  Serialize warp JITs independently to prevent a shared-pickle HCQ parameter
+  failure. Native CPU:LLVM compiles actual ONNX;40 alias/separate-state frames
+  agree, production worker passes both camera sizes and reset. Replace default
+  CD210 ONNX with Cheddar; DM/legacy external and external runtime pins remain.
+  CD210-specific optional signal observer stays unavailable for Cheddar.
+  No road-load/thermal or physical-driving validation, installed vehicle changes,
+  Params/control writes. Device disconnected during a later fresh QCOM compile;
+  completion/raw-result retrieval/scratch cleanup await reconnection. Full build
+  and broader CI follow publication. See docs/cheddar_model_review_20261118.md
+  and private scratch2026-11-19-cheddar-integration.
+
+- 2026-11-18: Cheddar GPU follow-up isolates the first QCOM failure to constant
+  Gather history expansion: 225 individual selections produce a388368-byte
+  shader, requiring3035 load units in a10-bit field. Command uint32 overflow
+  occurs before submission but after HCQ timeline advancement; optimizer retries
+  then await the missing signal. Coalesce consecutive selections into nine
+  slices without changing order/history; shader3064bytes/24units. Corrected old
+  runtime completes180finite recurrent frames;32 desktop Python selection/JIT
+  checks pass. Exact upstream ec91b74 compiler/runtime also runs and survives
+  saved-artifact checks. State aliases preserve captured outputs and avoid
+  separate-copy56.06ms overhead; compiled-readback policy averages33.39ms.
+  Synthetic full-image paths500calls: CD21028.70ms/p9534.61/max51.90/1over50;
+  Cheddar41.26/p9549.60/max65.74/22over50. Offroad little cores, not road-load
+  validation. CPU numerical differences remain characterized, not certified.
+  Hold model/default/catalog/runtime-pin replacement; production state/reset/
+  recovery integration and representative deadlines remain. No vehicle install
+  or Params/control changes. Native CPU CI follows publication. Review
+  docs/cheddar_model_review_20261118.md; private scratch2026-11-18-cheddar-runtime.
+
+- 2026-11-18: Owner replaces PR582 point shedding with equivalent computation
+  reuse. Decode vision association fields lazily once per lead per detector
+  update; retain original short-circuit reads, precise/normal gates and each
+  radar point's missing-speed fallback. Reuse unchanged paired-front motion
+  metrics and projection. No new setting, input filtering or history/policy
+  change. Baseline446fa79624 versus final code matches all11 controller outputs,
+  estimates, observations, aliases, continuity and timers on107full segments/
+  92routes/128086aligned inputs, both initial sensor preferences256172comparisons.
+  Python fallback8segments/9594inputs also exact. Two full-controller slowing
+  regressions fail on original PR582 and pass here. Local932native-backed and
+  860Python checks pass; desktop timing improves but is not a device latency or
+  commIssue cure measurement. Native/full CI and scheduled NAS deployment follow
+  publication. No vehicle writes. Private evidence
+  .analysis/scratch/2026-11-18-radar-compute/INDEX.md.
+
+- 2026-11-18: Indicator continuity replay now covers467 retained full segments/
+  60routes/523934aligned inputs. Bound early manual near-edge retreat by150ms
+  paired-rebase memory; uncertain near-line retreat requires same-side torque,
+  far-line progress and stable geometry within3s. Opposite driver/input guards
+  remain. Consecutive opposite manual turns bridge only the last250ms before
+  existing2s/1s-dark rearm, at10kmh+, with current growing steering. Independent
+  ordinary detector preserves5kmh admission and survives retained-intent expiry.
+  Native363->365, delayed-first-send410ms362->364, external364->366; no previous
+  request removed, two existing starts~100ms earlier/same ends, five lane ends
+  extended. Video confirms added11d6/0+17.410 and11f5/8+49.368. Todayf5/4 hold
+  .200->2.990s, f5/7 .246->2.446s delayed-native. f5/8 cancels after1.700s on
+  opposite driver, so two physical flashes not guaranteed. Reject broad history
+  causing parking/exit indications and next-signal suppression. Three baseline
+  failure shapes reproduced;1184localpass/9platformskip, Wiki25pass. Unknown
+  marking/narrow-width/source-delivery misses remain; no whole-corpus truth rate
+  or physical lamp proof. No vehicle writes. Native/full CI follows publication.
+  Evidence .analysis/archive/2026-11-18/indicator-continuity-fixes/INDEX.md.
+
+- 2026-11-18: Review PR581 EV4 wrapped navigation and PR582 radar load shedding.
+  Integrate EV4 message selection with the existing navigation policy. Scope
+  empty wrapped-route padding and HDA-only availability to EV4, preserving PV5
+  and legacy route handling. Tests cover real EV4 camera/HDA payloads, both HDA
+  buses, startup caching, mode/route admission and padding timeout. Extended
+  inventory covers104segments/23routes/two EV4s, three incomplete tails retained
+  only through complete messages. PR0x092 legacy mapping yields impossible
+  averages384+ and reproduces false section admission on the recorded payload.
+  Remove that unverified position DBC/registration, retain camera/bump/route
+  support; both-bus regressions fail before/pass after. Local252 checks pass;
+  native/full CI follows publication.
+  Hold PR582: exact contributor controller under smooth0.8m/s2 target slowing
+  reproduces lost leadCutInRisk/leadsCutIn and changed leadTwo once vLead falls
+  through0.5m/s. Existing confirmed holds depend on history beyond common_ok.
+  Two deterministic full-controller cases change14/11 frames; this is not a
+  replay of a captured maneuver. Reporter I9 route4cd/26..27 does confirm low
+  radarState cadence. No vehicle writes or measured physical improvement.
+  Private review and raw-log inventory .analysis/scratch/2026-11-18-pr581-582.
+
+- 2026-11-17: Carnival c4dcf95545dafe68 route299/14 on2b202df126 has
+  card state_tail71.409ms and per-frame threadCPUmax13.191ms in the same
+  aggregate, bounding at least58ms of that tail outside thread CPU execution.
+  Original state-publication timing reproduces radarcan inputTimeout within2ms.
+  Stock SCC retains mode1/StopReq1 through the fault, while host inactive output
+  reaches vehicle CAN at51.223s, TCS ACC_REQ clears38ms later, wheels move451ms
+  later. Production builder matches20 packets on mode/stop/acceleration/band.
+  Exact waiting operation remains unrecorded. Add bounded cruise phase wall/CPU
+  timings for Params, Bluetooth, assistant read/completion and button/total work.
+  Existing1Hz card diagnostics retain one correlated state-tail peak with frame,
+  refresh flag and receive timestamp. Eight delay-injection and three card-step
+  checks cover localization/reset/publication. Fixed recorded-input A/B matches
+  all82 scalar helper states on5974 frames, external command channels silent
+  assumed. Local331pass/2skip, six Linux-import cases await native CI. Same-device
+  stock reference12rlogs/34321SCC pairs agrees bus0/bus2 with no host longActive.
+  No historical per-call attribution, live install or physical cure proof.
+  Private evidence .analysis/archive/2026-11-17/carnival-299-14.
+
+- 2026-11-17: Evening11ee and morning11ef/f0 add23 full rlogs to retained
+  indicator audit, now426segments/55routes/477798aligned inputs. Bound invalid
+  lane-width gaps by existing150ms continuity while clearing new-admission time.
+  Recover video-confirmed11ee/6+41.508 left crossing; external replay324->325,
+  all existing starts/sides/sources/ends exact. Remove duplicate source adjacency
+  lookup for fresh already-admitted manual edges. Native Kick samples time after
+  reading worker to avoid concurrent publication appearing future-dated, and
+  records one bounded request-end diagnostic. Nine baseline regressions reproduced;
+  96 source-loop comparisons/768 ordinary packets exact; local1249pass/9skip.
+  Reject rearm steering accumulation (new parked-car avoidance indications),
+  invalid-width admission accumulation (11ee/9), and broader2s native tail (five
+  historical requests suppressed in fixed-input counterfactual). Normal-completion
+  minimum retained; two actual f0 short outputs each report two lamp pulses.
+  Unknown-left11f0/5, close opposite turn11f0/8 and other intersection misses remain.
+  Historical11ef/1 handshake cancellation cause and11ee/0 startup admission remain
+  unproven. No vehicle writes/physical cure proof. Details in existing replay doc
+  and private .analysis/scratch/2026-11-17-indicator-fixes. Native/full CI follows.
+
+- 2026-11-16: Owner requests at least two visible flashes for manual CAN-FD
+  indication. Panda/SPAS manual lane/turn normal completion now has a two-second
+  minimum, bound to the first submitted SPAS frame and original model request.
+  Common observation keeps the request alive; transport never revives a cancelled
+  request. Before first submission, normal completion waits at most two seconds
+  from observation start. Driver input, CANCEL/busy, disabling, opposite lamps,
+  stale/invalid inputs, geometry/return/timeout still cancel immediately. USB/B1
+  use the existing zero-minimum path. No new setting or counted flashes. Local
+  1105pass/7platform skips, including delayed first submission and cancellation.
+  Actual physical flash count, ECU acceptance and road behavior unverified.
+  Native/full CI follows this commit. No live vehicle writes.
+
+- 2026-11-16: Owner requests common indicator decisions for USB2CAN/B1 and
+  Panda/SPAS Kick, with settings grouped under Vehicle & Hardware / Indicator
+  Control. Kick now consumes the existing blink_source policy through a local
+  worker; retains exclusive lease, journal/model isolation and verified driver
+  lever priority. Remove separate LaneCrossing detector and model pulse/count
+  settings. Keep CanfdBlinkerKick as output selection and KickMode as transport
+  choice; existing common setting values/defaults govern indication (mode0 stays
+  automatic-off). Retire KickModelMode without migrating it into common choices.
+  Source-loop A/B on baseline90430cd1d3:48 comparisons/384 packet records exact;
+  shared observer, turn, USB/B1 transport algorithms unchanged. Local1013pass/
+  7platform skips. Physical SPAS continuous hold, lamp release and vehicle behavior
+  unverified; no vehicle writes. Native/full CI validation follows this commit.
+
+- 2026-11-15: Complete retained indicator audit uses baseline b12855935aa,
+  403 identified full-log segments/52routes/452218 aligned model frames.
+  TBT D+standstill tiny-negative speed invalidates three journeys. Preserve
+  Travel epoch only for that confirmed stopped noise; replay61starts yields
+  normal completions55->58, inputs4->1, clipped2, all other transitions agree.
+  B1 renews fresh authenticated acknowledged hold before metadata read, keeping
+  source expiry/local guards; 200ms delayed-read regression fails before/passes
+  after. Add timing and eight-exchange diagnostic history. Four historical
+  release5 lease_expired events lack ATT timings, physical cure unverified.
+  Actual cereal slicing disabled following_road_curve via caught TypeError;
+  individual indexing passes real-schema regressions. Manual-turn growth follows
+  partial unwind within current pressed intent, recovering11e3/13+53.048..59.288.
+  Final requests298->299, existing296 exact starts/two~.10s earlier, all existing
+  ends/promotions exact. Reject pre-intent history (new false11d6/0 left) and
+  road-edge fallback (lost real11e3/15 left fork). Four unmarked-road false
+  indications and two11e5/0 source-delivery misses remain. Full truth labels,
+  actual SubMaster receipt/receiver feedback unavailable; no perfect-rate claim.
+  Local889indicator+77Bluetooth pass/8platformskip. No live vehicle writes.
+  Evidence .analysis/archive/2026-11-15/indicator-fixes/INDEX.md and
+  docs/indicator_replay_20261114.md follow-up.
+
+- 2026-11-15: PreparationDeferred previously unwound daemon.main and closed the
+  USB/network owner even when only engine readiness/offroad admission was pending.
+  EngineHost.preload and its worker outlive Session.close; reconnect does not
+  itself restart preparation. Jetson prepare now retains its session, polls STATE
+  for the exact resident SHA onroad, resumes verified ENGINE_REQ when resident or
+  offroad, and handles an ignition change/stale HELLO without unwinding. New setup
+  remains offroad-gated. Setup timeout uses the existing client900s default with
+  one-second status/connection checks; inference deadlines are untouched. Real
+  transport errors, invalid replies, failed engines and mismatched contracts still
+  fail. UI reports resident wait with USB retained. Protocol2/3 framed regressions,
+  ignition changes and a simulated40s build covered;217 local related checks pass.
+  No reporter device access, physical USB test or confirmed readiness root cause.
+
+- 2026-11-15: Reporter Ioniq5 b4dcfe6ce00fe149 route1c/13..15 on16df8e63
+  contains three stationary P/onroad minutes, controls disabled.120 distinct
+  connection transitions,24 PreparationDeferred/waiting cycles averaging7.393s,
+  no ready state or jetsonPerformance. Each deferral precedes software net-down
+  by0.229..0.565s. Internal model3600frames averages25.398ms/max38.925ms,
+  zero frame gaps/invalid cameraOdometry; all3600 livePose valid with good flags.
+  Current Jetson firmware/Super/loaded model and exact deferral reason unrecorded.
+  Loaded=None/wrong SHA while onroad reproduces ignition-off deferral in real
+  mac.prepare; this is a candidate explanation, not proof for this device.
+  Our Nov14 transition event omitted preparation.message and used error='' on
+  every event; SwagLogger interprets presence as ERROR, yielding120 duplicated
+  errorLogMessage events. bfcf747adf records bounded reason/model identities,
+  uses ERROR only for retrying/blocked, shows ignition-off requirement in UI.
+  f636c0b5a2 tests real severity separately from device ZMQ sink.90 local status/
+  startup/HUD checks and Linux43680147528 main2596/56skip plus other groups pass.
+  No reporter device writes or connection-recovery proof.
+  Evidence .analysis/scratch/2026-11-15-ioniq5-route1c.
+
+- 2026-11-15: Owner reports missed turns/lanes and straight-road indications
+  after Nov14 fixes. Post-update11e0 evening/11e1 morning run91eb1e86bb and
+  B1 release5 exact ELF.35 requests, zero reported driver_override, three
+  TWAI0x600 bus-error+TX-failed events, one confirms0 frames/no lamp. Two moving
+  holds lose accepted ID while board remains waiting, subreason absent.
+  Junction relabel gate erased above30kmh manual-turn onset. Far-boundary-only
+  spike erased another approach. Current model lane desire lit on straight
+  travel. Tiny negative estimated speeds ended two stopped holds.
+  Remove manual-turn relabel gate, bounded150ms far-only spike wait with no
+  emission, require current model lane probability plus both boundaries moving
+  .15m/.30..55s, permit existing hold at confirmed D standstill abs(v)<.1m/s.
+  Capture once-per-request lost-ACK diagnostic and late ownership transitions.
+  92836-frame/81-rlog/eight-route fixed-input replay99->102 requests,97 exact,
+  one turn .447s earlier, straight false indication removed, four added manual
+  requests. Two older additions lack retained video for visual classification.
+  Seven regressions fail before correction,898 local checks pass/2skip.
+  Normal GitPull/full comma restart.
+  CAN transmit fault and moving ACK-loss causes remain unresolved. No live
+  writes/actuation or physical proof of Nov15 corrections. Evidence
+  .analysis/archive/2026-11-15/indicators, docs/indicator_replay_20261114.md.
+
+
+- 2026-11-14: SD/NVMe Super image uses reviewed R2 initrd PARTUUID resolution,
+  exact-one-device admission, same-disk APP/EFI/DATA, and portable storage format2.
+  Official vendor TEGRA_BOOT_STORAGE is deprecated and can remain mmcblk0 when
+  EFI is already mounted; validate the mounted EFI against the actual root disk.
+  Reuse hash-verified v0.6 ONNX after a redundant network fetch timed out.
+  ARM image43584236953 on3903ab9889 passes91/1skip and offline chroot/storage/
+  capsule/first-DATA admission checks. Signed N16 runtime stays0cb67d46cc.
+  Raw40GiB SHA256fd73ab80fc635a02a6884ec422497f6be986d60535170f58254c20bbdaf2dfd9;
+  compressed8538661725B SHA256771644c507b72e96ed5bd69967f8d24bc757b1bf0d7aaff84efab01244fa6743.
+  Installer977ebb826d ZIP8563362842B SHA256d2d8058cc82cb0c0e3e9cb712f0fa9ecddfde9a2c48f502ef2a4cd1842be0c62.
+  Actual final ZIP extraction/CRC and bundled Python preparation in Korean/space
+  path reproduce the raw hash; installed initrd NVMe drivers, helper sources,
+  capsule, consumer ordering and clean EFI66012160B free independently read back.
+  v0.7.0-super-auto-sd-nvme-preview targets P3767-0005/P3768 bootable JetPack6.x;
+  published on NAS with full readback SHA256 and HTTPS checks; GitHub prerelease
+  jetson-super-auto-sd-nvme-20261114 points to installer977ebb826d. Final native
+  integration43586335520 and full-build43586335505 pass.
+  physical new-image SD/NVMe boot, QSPI update and power interruption unverified.
+  Evidence .analysis/scratch/2026-11-14-super-sd-nvme. Existing Super devices use
+  normal runtime GitPull/restart; automatic firmware installation is image-side.
+
+- 2026-11-14: Owner I5PE07b62e389ed26c81 already has protected R2 SD,36.4.7,
+  Super DT, MAXN_SUPER id2/GPU1020MHz. No image rewrite needed for this device.
+  Startup route11dd reaches host ready around94s, then comma warp preparation
+  takes30.956s. Setup can block20s against the old8s display lease. Add explicit
+  bounded setup phases22s, model/warp/active wording and jetlinkConnectionState
+  transition events, verified in actual11df/0 full rlog. Live monitor catches one
+  false ERROR while warp prepares: sampling time before atomic status read can
+  reject a concurrently newer record as future-dated. Two regressions fail before
+  and pass after post-read time sampling. Preserve optional clock argument used
+  by standalone HUD; initial CI caught that caller and correction passes88 local
+  status/startup/HUD checks. Native43585815662 main2571/56skip plus other groups,
+  full-build43585815661 pass. Owner pulled/restarted91eb1e86bb in P/zero speed/
+  controls disabled, N16 active/MAXN_SUPER verified. Two fixed restarts reach
+  active94.420/95.885s after monitor start, no error badge after daemon connection
+  starts. Deliberate process-stop stale reports before daemon restart are excluded.
+  This tests current installed image and software restart, not new image boot.
+
+- 2026-11-14: I5PE Nov13/14 six drives,60 hash-matched full rlogs on162da468cc,
+  show31/33 manual turns with physical onset all2.48..2.50s and60/63 B1 requests
+  reporting driver_override. Release4 rejects its persistent0x413 tap echo during
+  dark flashes. Release5 remembers confirmed same-side echo first seen during tap,
+  closes allowance on post-tap neutral, preserves raw0x3C1/lease/opposite guards.
+  Isolated native predicate replay62 captured taps/1820frames rejects62 before,
+  zero after; confirmed delivery assumed, running historical ELF/subreason unknown.
+  Diagnostic read before STOP logs one b1TapDiagnostic per failed request.
+  Manual boundary transient retreat150ms and paired bounded shift tolerance recover
+  11d9/2+44.458 and4+21.688. Manual-to-turn promotion preserves request identity
+  in11d4/9 and11d5/0. Model-turn requires same-side15deg and3deg/s, blocking false
+  left11d9/5+30.346(frame6609). Fixed-input68873frames yields61->62 requests,
+  other60 exact starts/sides retained. Below5kmh intent experiment reverted after
+  adding a parking indication suppressed the following left turn. Local878pass,
+  2platform skips; native MSVC and ESP32 core3.3.5 build pass. B1 release5 app651488B,
+  SHA256bf60f950cf3f1334fd9e4fe932a55b45a1e2cf2a2d521207196a6884b79a3b4b.
+  Normal GitPull/restart plus existing authenticated idle B1 OTA. No live writes
+  or physical hold proof. Details docs/indicator_replay_20261114.md and private
+  .analysis/archive/2026-11-14/indicators.
+
+- 2026-11-12: Owner requests SD-only automatic Super firmware provisioning.
+  Official NVIDIA capsule path is available. R2 excluded /opt/ota_package and
+  mounted EFI read-only; restore official36.4.7 Super capsule from pinned deb
+  b7600d3c65be858e8de2b46764221e128f472480fe801b411072d874326adfc2,
+  capsule50796752B SHA256fc07e537329561d520052d2e45a09c516ed430369078224971ed70f5bbe1ec2f.
+  Image-only bootstrap validates P3767-0005/P3768, bootable36.x<=36.4.7,
+  root-SD/EFI/DATA and NVIDIA spec. Stage via vendor capsule helper, temporarily
+  remount EFI rw, verify bytes/UEFI request, automatic reboot before GPU users.
+  Device-bound durable DATA transaction stops repeated failed updates. Next
+  boot verifies capsule status1, changed slot,36.4.7,Super DT and MAXN_SUPER GPU
+  ceiling before inference. Already-matching boards only verify power. Keep
+  vendor spec discovery/boot verification; serialize its automatic capsule work.
+  USB boot screen reports progress/failures. APP remains read-only. Existing
+  GitPull does not install image provisioning. Pre36 firmware unable to boot
+  this SD still requires NVIDIA's prerequisite path; no arbitrary downgrade.
+  Final review found fresh-image DATA admission still requiring last-loaded.json
+  after the builder removed reference engines. Withhold the initial0.6 package;
+  add an explicit preloaded-model marker and installed-helper chroot admission
+  check, preserving legacy completed-runtime checks. Final builder393b98d733
+  includes codea4a2c898d5 and EFI dirty-bit repair2b87210c09. ARM image43209977486,
+  integration43209977709/full-build43209977573/eGPU43209977711/docs43209977884 pass.
+  Native provisioning/storage34pass/1skip; Windows focused39pass/7skip. Actual
+  Windows ZIP CRC/bundled-Python preparation matches raw40GiB SHA256
+  b2645ce45a6e20a6932ae11338dd9cbf95af52309ebaf8e3a0131a962249886f.
+  Compressed8537584278B SHA25634312ff6d9ea216a947f725b80059cc140952992d0282391e50c6dea6796d36c;
+  ZIP8562284725B SHA256259fe2b1724256806b4254174c2906f0c6d1a5f863b2ec7dd0730a1d0f5e090c.
+  Independent image readback confirms installed sources/capsule/consumer ordering,
+  fresh DATA marker and clean EFI with66012160B free. Release
+  jetson-super-auto-sd-20261112/v0.6.0-super-auto-preview is a physical-boot
+  unverified preview; older v0.5 warns about its first DATA admission issue.
+  Physical QSPI update/boot/power interruption and reporter39ms improvement
+  unverified. No live device writes. Evidence and publication readbacks in
+  .analysis/scratch/2026-11-12-super-bootstrap/final.
+
+- 2026-11-12: Ioniq5 b4dcfe6ce00fe149 route0d/13..15 on d37a6d30 confirms
+  host5a2784cc applied but174 samples all super_profile_missing,15W, GPU624.75MHz,
+  EMC2133MHz. Device-tree p3767-0005 lacks Super suffix; NVIDIA nvpower.sh
+  relinks the public R2 image's existing Super profile to ordinary15W/7W.
+  Orin Nano8GB hardware supports Super; exact QSPI version is unrecorded.
+  Model56.722ms/all2873over50,727 frame gaps exactly match invalid odometry;
+  host execution/completion38.895ms, CPU core means4.9..22%,60..61C/no throttle,
+  no USB timeout/disconnect in these segments. CruiseMismatch also present;
+  do not infer it shares this cause. Add explicit super_firmware_required.
+  N16 host0cb67d46cc4ac448326cc9b272ebfebdc6fde797 signed/published67195643B,
+  SHA256 ed22268f318a9db35de78049b0bc88ebfb09df00c9c661c558bb32e23cf98ccd.
+  HTTPS/full hash/signature verified, Jetson43177120838 and full-build CI pass.
+  SD build43177492508 on ARM64 succeeds with signed N16 in factory/DATA,
+  matching ONNX preloaded and board-specific TensorRT engine built first boot.
+  Raw40GiB SHA256 8da67d9b1eff6d7843a26c825fac307be82201e08e55549b76332d77f8f0d196;
+  compressed8505195694B SHA25629617d9bb36c54768bd8b69685b587efc7520dbb6a57191555b6061048539940.
+  Imports/model hashes/privacy/fsck/GPT/systemd graph pass. Physical boot and
+  firmware repair remain unverified. No live-device or QSPI writes. Evidence
+  .analysis/scratch/2026-11-12-ioniq5-route0d. SD v0.5.0-super-preview published
+  on NAS; full NAS readback hashes and public HTTPS installer/image checks pass.
+  Windows ZIP8529895780B SHA2566c05b5c05e53922663d58529696ff31f683aec1602121873e2da3509e0a729c5.
+  Actual ZIP extraction/CRC and bundled Python preparation in Korean/space path
+  reproduce the raw image hash. Physical SD write/boot/performance unverified.
+
+- 2026-11-12: Ioniq5 b4dcfe6ce00fe149 route0b/12..14 on ffa5723e has174
+  fresh host samples, all15W/GPU624.75MHz/EMC2133MHz,53..57C,no thermal throttle,
+  CPU core means5..23%,5.2GiB available. Model56.864ms and724 frame gaps exactly
+  match invalid odometry; no USB disconnect/timeout evidence in these segments.
+  Add named NVIDIA MAXN_SUPER startup selection, once-per-boot locking, mode/
+  GPU-ceiling verification and explicit missing-profile/reboot/firmware failures
+  through host health and route logs. New image units precede Xorg/HUD/inference
+  and update-apply candidate GPU validation;
+  existing runtime attempts setup before backend imports. NVIDIA reboot prompts
+  are declined. Never infer full Super operation from the name alone or flash
+  QSPI blindly. N16 host5a2784cc2dc920cf54d2e40e7e4d9dad1c56b955 signed/published,
+  67193439B/SHA256 4b48fd829c6aa1aa12422404090eb7e5f87370e8187e3ce99636be2a30166c94.
+  HTTPS/signature verified; Linux CI43166733955 main2502pass56skip plus other
+  groups and Windows installer pass. Other model host pins unchanged. Public SD
+  image binary not rebuilt; image-generation code includes the new service.
+  Reporter firmware/profile inventory, physical boot and latency cure await new
+  device evidence. An old protected image can still require an early-boot patch
+  if NVIDIA rejects its late mode switch. Private scratch2026-11-12-ioniq5-jetson
+  and2026-11-12-jetson-auto-super preserve evidence. Normal GitPull/full reboot.
+
+- 2026-11-11: Restore Long Kp/Ki/Kf for identified Ray EV CommaPedal with
+  CC_ONLY_CAR/PEDAL_INTERCEPTOR and OP longitudinal. Shared capability gates
+  catalog/snapshot and actual speed-PID tuning, startup plus ~1s refresh.
+  Ki title corrected to x0.001. Existing defaults100/0/100 and saved values
+  retained; old saved values become effective. Related312 tests pass locally.
+  Fixed-input production replay of additional Ray00000003/0 matches1713
+  baseline commands within2.99e-8. Initial candidate100/50/100 adds mean-.022
+  m/s² at46..55s; Ki100 adds-.044. This is an estimate with recorded motion
+  fixed. Optimal gains/physical response/incident correspondence unverified.
+  Details docs/comma_pedal.md, private archive2026-11-11/ray-tuning.
+
+- 2026-11-11: Ioniq5 b4dcfe6ce00fe149 route8/7..10 on ed157919 confirms
+  ShareData0/xiaoge stopped, little-core load64..76%, but model56.29ms and
+  Jetson execution/completion39.13ms persist.947 frame gaps match invalid
+  odometry. Add root read-only low-priority observer under /run, sampled1Hz,
+  nvpmodel30s, CPU/GPU/EMC clocks/limits/load, rails, cooling, memory, topCPU
+  processes and server-thread scheduler wait. Cache with age/unavailable status;
+  comma jetsonPerformance events bind frame/USBseq/runtime/model and timings.
+  Use elapsed-time telemetry requests so dropped frame IDs cannot starve logs.
+  N16 signed host f07617011dc02856d1e0ae5fa649908f1d11387b published,67188353B,
+  SHA256 13aba9e1ad7068f537529987fdca71778918d74aaf64e73860fb0c120a990909.
+  HTTPS/signature verified. Jetson CI42963567764 passes2481/56skip plus other
+  groups; Windows installer/eGPU/docs pass. Normal GitPull and full comma/Jetson
+  reboot. Other model host pins unchanged. No vehicle install or real Jetson
+  sensor/overhead test;39ms root cause awaits new logs. Private evidence in
+  .analysis/scratch/2026-11-11-jetson-performance and 2026-11-11-ioniq5-route8.
+
+- 2026-11-11: Keep fixed SCC11 input case attached to Casper ac960474. New
+  RayEV53e037b67afdc67d/159e3a01 is CommaPedal. Supplied00000002/0 has no
+  longActive and all1385 commands disabled. Additional NAS00000003/0 has
+  active37.944..38.753 and43.163..end. At46..55s all900 requests negative
+  (mean-.179m/s²), actualmean+.146, speed70.88->75.61km/h, normalizedpedal
+  .418..505 and nativegas34..41%, no driver input/lead/currentCANerror/pedal
+  fault/TXblock. PID P/F active,I0. Fixed map and PR570 x2 raw scaling need
+  vehicle calibration/feedback review. Both handovers restartgas0, ramp.02/40ms,
+  raw8pairs reproduce, with about1m/s² decel. Additional route incident match
+  unconfirmed. Both rlogsdf90dirty versus suppliedheaderecdd. No production
+  change or validated fix. See docs/comma_pedal.md and private Ray archive.
+
+- 2026-11-11: Casper owner supplies normal 1f02/0,1 on older2ea4415ac,
+  recorded Nov11 on same ac960474 as Nov9 failure1ef4/12 b1c827468f.
+  Fixed10.4m/+0.2 absent in6053 plausible good objects, present2163/2217 bad.
+  Both good logs also have canState1 errorPassive/REC255, about4k errorIRQ/s
+  versus10k/s bad. Do not identify that passive condition alone as SCC cause.
+  SCC receiver/DBC/classic generator/Panda drivers unchanged between commits.
+  MAIN and steady-state forwarding audit do not explain difference. Exact
+  source SCC-method9150 and isolated full radar-controller3551 A/B outputs
+  match, including both versions accepting the bad object. Good dirty=true,
+  saved PandaSignatures differs, good early-boot versus baduptime729s confound
+  rollback inference. Failure NAS11..14 empty, archived12 available. Upstream
+  freeze trigger/causal commit unresolved. No production change. Details in
+  docs/casper_scc_input_20261109.md, private archive2026-11-11/casper-version.
+
+- 2026-11-11: Owner requests state2 trial after I5PE11c8/2 rollback with real
+  radar lead41 maintained. Camera-SCC final ACCMode1/StopReq1 now promotes
+  receding real-lead state1 to SCC_ObjSta2, alongside existing no-lead state0
+  fallback. Scope chosen for final stop packets; departure restores normal
+  relative-speed mapping. Four regressions fail before, related261 pass after.
+  Eight-log full-builder A/B23987calls changes475 object-state/CRC packets,
+  23512 identical; acceleration/phase/synthetic-marker outputs agree. OEM
+  parity remains partial: I5PE band.04 vs ours.20, target distance, InfoDisplay,
+  entry timing and trajectories differ. Prior nine failure entries had state2.
+  ESC acceptance and physical hold effect remain unverified. Evidence private
+  .analysis/archive/2026-11-11/stop-state-trial and existing stop-object doc.
+
+- 2026-11-10: Use the actual Carrot cruise cancel latch, not cruise enablement
+  or a timeout, to pause automatic physical indicator requests until SET/RES or
+  +/- clears it. Keep the driver's lever and explicit BT signals independent.
+  Ioniq 5 PE 11c5/36 video shows the right-hand split near 56s. Current-state
+  right-lane probability was still low; the first two future forecast rows
+  agreed before the crossing. The optional model-desire lamp observes these
+  only with measured same-side boundary approach and existing ownership gates.
+  A/B replay through the lamp policy with a ready receiver: new right request
+  at 55.800s; the other 15 segments match. A forecast-owned widening fork
+  tracks far-side progress and lane relabeling while same-side intent persists;
+  11c5/36 owns one request until 58.698s. Replay does not prove physical light.
+
+- 2026-11-09: Fix the four full-build Bluetooth import failures previously
+  reported as pre-existing. Cluster paths expose openpilot/tools as top-level
+  tools, hiding root tools/jetlink even with the repository first on sys.path.
+  Extend only that legacy package namespace using pkgutil; canonical
+  openpilot.tools stays scoped. Fresh-process regressions cover both path orders,
+  vehicle-only paths, preloaded tools, real Monitor/Owner and updater imports.
+  Four cases reproduce failure before correction; all six pass after. Desktop
+  Bluetooth61 pass/one Linux-only skip. This is a production import failure
+  under the same path condition; prior CI failure does not establish device safety.
+  Reviewed PV5 captures show controlsd NameError, plus signal-camera geometry
+  rejection; no tools.jetlink exception in those three captures.
+
+- 2026-11-09: PV5 uploaded process_crash13:30:20 at e318f767 proves controlsd
+  repeatedly exits in publish with undefined t_since_plan. Introduced by our
+  7d337 stop-object change; the previous state_control/helper checks missed the
+  publish scope. Compute plan age from SubMaster in publish. Complete-method
+  real-cereal regression reproduces the NameError before correction and passes
+  54 cases afterward, including inactive/non-CANFD and stale/invalid inputs.
+  Add it to native Signal and full-build CI. Local related97 and F821 check pass.
+  Vehicle installation/restart and physical operation require separate evidence.
+
+- 2026-11-09: Casper EV 1ef4/12 has bus2 SCC11 fixed10.4m/+0.2m/s in
+  2163/2217 plausible objects, 176 SCC/vision handoffs, original FCA fault297/2990.
+  Panda hardwareCAN2/canState1 error-passive has606231 new error IRQs/59.9s;
+  this is distinct from logical SCC bus2, whose counter is continuous. Owner
+  confirms stock wiring; no proven common electrical root cause. Add confirmed
+  current CAN error-storm and recurring raw Casper FCA fault alerts/no-entry/
+  disable; AlwaysLateral cannot bypass them. Preserve raw evidence and outgoing
+  FCA compatibility handling. Replay confirms CAN0.591s/FCA2.141s into segment.
+  Separately owner requests CANFD no-lead signal-stop3m object plus cone; newest
+  recurrence log deleted. Archived I5PE stock1138 StopReq packets have object2,
+  distance3.4..4.4m; older failure has no-object204.6m/239.4mps. Camera-SCC trial
+  fills3m/relative-vEgo/state2 only after final low-speed StopReq/interlocks and
+  fresh signal-stop/no-real-lead gates. No radar/model/MPC/aReq/jerk/band change.
+  Generated-packet marker drives fresh C3/C4 cone; not ESC acceptance or OEM icon.
+  Timestamp-sorted2998-call replay changes681 object/CRC packets,2317 identical.
+  Local465/Wiki25 pass; final native42554894007 passes1960+362subtests/40skip,
+  131backend+216focused. Full build/control/UI pass; final group retains the same
+  four tools.jetlink Bluetooth imports as baseline0df836. Code7d337b0549 plus
+  coneb8f7f3b405; NAS scheduled replay7d337 verified1196 frames/hash/public page.
+  Normal GitPull/full comma restart, no vehicle installation or physical hold
+  proof. See docs/casper_scc_input_20261109.md and docs/canfd_signal_stop_object_20261109.md.
+
 - 2026-11-09: Ioniq 5 PE route 11bb/7 camera shows a manual move into the
   right lane near 37 s. Speed fell from above 30 to 26.43 km/h during approach;
   wheel angle was about 22 degrees. The 30 km/h boundary observer reset.

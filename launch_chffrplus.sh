@@ -487,8 +487,17 @@ function heal_scons_cache {
 # remove them. Request creation must not require a working build environment.
 REBUILD_REQUEST="/data/rebuild_all.request"
 REBUILD_LOG="/data/rebuild_all.last.log"
+# Present from the Params build until the main build finishes. Left behind by a power cut mid-build,
+# whose empty or truncated outputs (e.g. a .so) SCons still treats as up to date.
+BUILD_MARKER="/data/carrot_build.inprogress"
 
 function consume_rebuild_request {
+  if [ -f "$BUILD_MARKER" ] && [ ! -f "$REBUILD_REQUEST" ]; then
+    echo "Previous build did not finish (power loss?); requesting Rebuild All"
+    echo "interrupted build" > "$REBUILD_REQUEST" || return 1
+  fi
+  # Armed right before the Params build; sync -f so it is on disk before SCons writes outputs.
+  : > "$BUILD_MARKER" && sync -f "$BUILD_MARKER" || echo "Cannot write $BUILD_MARKER; power-loss rebuild disabled"
   [ -f "$REBUILD_REQUEST" ] || return 0
   # Keep the request if cleanup fails or is interrupted. This function never
   # reboots; successful cleanup consumes it before compilation starts.
@@ -618,6 +627,11 @@ function launch {
 
   # hardware specific init
   if [ -f /AGNOS ]; then
+    # The updater UI imports TiciLPA through HARDWARE before the full runtime
+    # bootstrap. Its pure-Python serial dependency also works on the old OS.
+    if ! run_startup_command ensure_python_package serial pyserial 1; then
+      show_startup_failure "AGNOS startup dependency pyserial is unavailable"
+    fi
     if ! agnos_init; then
       flock -u 9
       while true; do sleep 1; done
@@ -694,6 +708,7 @@ function launch {
       fi
     fi
   fi
+  rm -f "$BUILD_MARKER"
   # Never start driving services if a rebuild left the Params registry stale.
   if ! run_startup_command python3 "$DIR/openpilot/system/manager/params_check.py"; then
     echo "Native Params still do not match this checkout; not starting manager."

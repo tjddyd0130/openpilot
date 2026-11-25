@@ -5,6 +5,7 @@ from openpilot.cereal import log
 from openpilot.common.constants import CV
 from openpilot.common.realtime import DT_MDL
 from openpilot.common.params import Params
+from openpilot.common.tbt_signal import lane_request
 from openpilot.selfdrive.carrot.bluetooth.model import CommandReader, RUNTIME, read_json
 from openpilot.selfdrive.carrot.bluetooth.physical import HOLD_PATH
 from openpilot.selfdrive.controls.lib.desire_lib.boundary_indicator import BoundaryIndicator
@@ -31,15 +32,17 @@ AUTO_APP_WAIT_S = 10.0
 
 
 class DesireHelper:
-  def __init__(self, tesla_auto_signals=False, boundary_indicator_supported=False, *, fingerprint='', native_voice_signal=False):
+  def __init__(self, tesla_auto_signals=False, boundary_indicator_supported=False, *, fingerprint='', native_voice_signal=False,
+               kick_supported=False):
     self.params = Params()
-    self.boundary_indicator_supported = boundary_indicator_supported
+    self.external_indicator_supported = boundary_indicator_supported
+    self.boundary_indicator_supported = boundary_indicator_supported or kick_supported
     self.boundary_indicator_enabled = False
     self.manual_turn_indicator_enabled = False
-    journal = read_json(RUNTIME/'boundary-indicator.json', {}) if fingerprint or boundary_indicator_supported else {}
+    journal = read_json(RUNTIME/'boundary-indicator.json', {}) if fingerprint or self.boundary_indicator_supported else {}
     journal = journal if isinstance(journal, dict) else {}
     self.boundary_indicator = BoundaryIndicator(
-      journal if boundary_indicator_supported or journal.get('voice_fingerprint') == fingerprint else None,
+      journal if self.boundary_indicator_supported or journal.get('voice_fingerprint') == fingerprint else None,
       minimum_speed=MANUAL_INDICATOR_MIN_SPEED)
     self.model_indicator = ModelIndicator()
     self.model_desire_indicator_enabled = False
@@ -47,6 +50,11 @@ class DesireHelper:
     self.indicator_journal_time = 0.
     self.bluetooth_commands = CommandReader('lane')
     self.assistant_lane = AssistantLane(fingerprint=fingerprint, native_signal=native_voice_signal)
+    # Only a car whose carcontroller may kick the lamp (CanfdBlinkerKick: HyundaiSafetyFlags.CANFD_BLINKER_KICK, set by
+    # modeld from CarParams) takes lamp ownership for it; every other car keeps the previous lamp interpretation.
+    self.kick_supported = kick_supported
+    self.tbt_lane_signal = False
+    self.manual_indicator_minimum = 0.
     self.frame = 0
 
     # FSM core
@@ -131,9 +139,12 @@ class DesireHelper:
   # params/model
   # ─────────────────────────────────────────────
   def _update_params_periodic(self):
-    if self.boundary_indicator_supported and (self.frame == 1 or self.frame % 20 == 0):
+    if self.kick_supported or self.boundary_indicator_supported and (self.frame == 1 or self.frame % 20 == 0):
       mode = self.params.get_int("AutoBlinkerControl")
-      lamp_mode = mode in (1, 2) and not self.params.get_bool("CanfdBlinkerControl")
+      kick = self.params.get_bool("CanfdBlinkerKick")
+      self.manual_indicator_minimum = 2. if self.kick_supported and kick else 0.
+      supported = self.kick_supported if kick else self.external_indicator_supported
+      lamp_mode = supported and mode in (1, 2) and not self.params.get_bool("CanfdBlinkerControl")
       self.boundary_indicator_enabled = lamp_mode and self.params.get_bool("ManualLaneChangeIndicator")
       self.manual_turn_indicator_enabled = lamp_mode and self.params.get_bool("ManualTurnIndicator")
       self.model_desire_indicator_enabled = lamp_mode and self.params.get_bool("ModelDesireIndicator")
@@ -143,6 +154,7 @@ class DesireHelper:
       journal = read_json(RUNTIME/'boundary-indicator.json', {})
       stamp, direction = journal.get('time'), journal.get('mask', journal.get('direction'))
       now = time.monotonic()
+      self.tbt_lane_signal = bool(self.kick_supported and kick and mode == 2 and lane_request(journal, now))
       if (type(stamp) in (int, float) and math.isfinite(stamp) and self.indicator_journal_time < stamp <= now and
           now-stamp < 20 and type(direction) is int and direction in (1, 2, 3)):
         self.boundary_indicator.own(now, direction)
@@ -170,17 +182,18 @@ class DesireHelper:
   # ─────────────────────────────────────────────
   # blinkers/ATC (원본 로직 유지, side 계산은 별개)
   # ─────────────────────────────────────────────
-  def _update_driver_blinker(self, carstate):
-    st = carstate.leftBlinker * 1 + carstate.rightBlinker * 2
-    st = self.boundary_indicator.filter_lamp(st)
-    if self.tesla_auto_signals:
+  def _update_driver_blinker(self, carstate, *, valid=True):
+    lamps = carstate.leftBlinker * 1 + carstate.rightBlinker * 2
+    st = self.boundary_indicator.filter_lamp(lamps)
+    if self.tesla_auto_signals or self.kick_supported and self.boundary_indicator.blocked:
+      driver_lamps = lamps if self.kick_supported else st
       driver = int(getattr(carstate, "turnSignalDriverDirection", 0))
-      driver_valid = bool(getattr(carstate, "turnSignalDriverValid", False))
+      driver_valid = valid and bool(getattr(carstate, "turnSignalDriverValid", False))
       counts = (getattr(carstate, "leftBlinkerStalkCount", 0), getattr(carstate, "rightBlinkerStalkCount", 0))
       last, self._driver_signal_counts = self._driver_signal_counts, counts
       left_press, right_press = (counts[0] != last[0], counts[1] != last[1]) if last else (False, False)
       press = (BLINKER_LEFT if left_press else BLINKER_RIGHT) if left_press != right_press else BLINKER_NONE
-      if st == 3:
+      if driver_lamps == 3:
         self._manual_signal_direction = BLINKER_NONE
         self._manual_signal_grace = 0.0
       elif not driver_valid:
@@ -191,7 +204,8 @@ class DesireHelper:
         self._manual_signal_direction = driver or press
         self._manual_signal_grace = 1.0
         st = self._manual_signal_direction
-      elif st == self._manual_signal_direction and st:
+      elif driver_lamps == self._manual_signal_direction and driver_lamps:
+        st = self._manual_signal_direction
         self._manual_signal_grace = 0.5
       elif st != 3 and self._manual_signal_grace > DT_MDL:
         self._manual_signal_grace -= DT_MDL
@@ -200,6 +214,19 @@ class DesireHelper:
         self._manual_signal_direction = BLINKER_NONE
         self._manual_signal_grace = 0.0
         st = BLINKER_NONE
+    elif self.kick_supported:
+      self._manual_signal_direction = BLINKER_NONE
+      self._manual_signal_grace = 0.0
+      self._driver_signal_counts = (getattr(carstate, 'leftBlinkerStalkCount', 0),
+                                    getattr(carstate, 'rightBlinkerStalkCount', 0))
+    # An admitted native TBT signal is intentional lane-change input, unlike
+    # manual/model/low-speed indication. Require the real lamp and a neutral,
+    # valid driver lever; ordinary lane/BSD/torque/FSM admission still follows.
+    if (self.tbt_lane_signal and valid and lamps == BLINKER_RIGHT and st == BLINKER_NONE and
+        self._manual_signal_direction == BLINKER_NONE and carstate.vEgo >= LANE_CHANGE_SPEED_MIN and
+        not carstate.steeringPressed and not getattr(carstate, 'blinkerLever', 0) and
+        getattr(carstate, 'turnSignalDriverValid', False) and getattr(carstate, 'turnSignalDriverDirection', 0) == 0):
+      st = BLINKER_RIGHT
     changed = st != self.driver_blinker_state
     self.driver_blinker_state = st
 
@@ -208,7 +235,7 @@ class DesireHelper:
       enabled = False
     return st, changed, enabled
 
-  def _update_stalk(self, carstate) -> int:
+  def _update_stalk(self, carstate, *, valid=True) -> int:
     """Side of a turn-signal lever press since the last update (BLINKER_LEFT/RIGHT), else BLINKER_NONE.
 
     The lamp-based blinker cannot show a press while the lamp is already flashing (one press flashes
@@ -220,10 +247,10 @@ class DesireHelper:
     last, self.stalk_counts = self.stalk_counts, counts
     if last is None:
       return BLINKER_NONE
-    if self.tesla_auto_signals:
+    if self.tesla_auto_signals or self.kick_supported and self.boundary_indicator.blocked:
       left_press, right_press = counts[0] != last[0], counts[1] != last[1]
       if (carstate.leftBlinker and carstate.rightBlinker) or \
-         not getattr(carstate, "turnSignalDriverValid", False) or left_press == right_press:
+         not valid or not getattr(carstate, "turnSignalDriverValid", False) or left_press == right_press:
         return BLINKER_NONE
       direction = BLINKER_LEFT if left_press else BLINKER_RIGHT
       driver = getattr(carstate, "turnSignalDriverDirection", 0)
@@ -388,20 +415,25 @@ class DesireHelper:
     self._update_params_periodic()
     if self.boundary_indicator_supported:
       indicator_now = time.monotonic()
+      # Reset parking maneuver evidence while CANCEL is latched. Keep updating
+      # lamp isolation so an OEM one-touch tail cannot become a steering request.
+      lamp_busy = getattr(carstate, 'cruiseCancelState', False) or self.lane_change_state in (
+        LaneChangeState.laneChangeStarting, LaneChangeState.laneChangeFinishing)
       self.boundary_indicator.update(indicator_now, carstate, modeldata,
         enabled=self.boundary_indicator_enabled, valid=indicator_valid,
         # Navigation preparation is not driver intent. Reserve only an executing
         # lane-change maneuver; model desire probabilities also predict manual moves.
-        busy=self.lane_change_state in (LaneChangeState.laneChangeStarting, LaneChangeState.laneChangeFinishing))
+        busy=lamp_busy)
       if self.model_indicator.active and self.model_indicator.active.source == 'manual' and not self.boundary_indicator_enabled:
         self.model_indicator.active = None
       self.model_indicator.update(indicator_now, carstate, modeldata,
         valid=indicator_valid, lateral_active=lateral_active,
         desire_enabled=self.model_desire_indicator_enabled, path_enabled=self.model_path_indicator_enabled,
-        busy=self.lane_change_state in (LaneChangeState.laneChangeStarting, LaneChangeState.laneChangeFinishing),
+        busy=lamp_busy,
         isolation=self.boundary_indicator, manual_edge=self.boundary_indicator.request_direction, command_curvature=indicator_curvature,
         feedback=read_json(HOLD_PATH, {}) if self.model_indicator.active else None,
-        manual_turn_enabled=self.manual_turn_indicator_enabled, yaw_rate=indicator_yaw_rate)
+        manual_turn_enabled=self.manual_turn_indicator_enabled, yaw_rate=indicator_yaw_rate,
+        manual_minimum=self.manual_indicator_minimum)
 
     elif self.boundary_indicator.blocked or not self.boundary_indicator.initialized:
       # Expire a voice-owned lamp mask without enabling PE-only geometry observation.
@@ -433,9 +465,11 @@ class DesireHelper:
     self._check_desire_state(modeldata, carstate, self.maneuver_type)
 
     # blinkers
-    driver_st, driver_changed, driver_enabled = self._update_driver_blinker(carstate)
-    physical_stalk_press = self._update_stalk(carstate)
-    stalk_press = self.boundary_indicator.filter_lamp(physical_stalk_press)
+    driver_input_valid = not self.kick_supported or indicator_valid and carstate.canValid
+    driver_st, driver_changed, driver_enabled = self._update_driver_blinker(carstate, valid=driver_input_valid)
+    physical_stalk_press = self._update_stalk(carstate, valid=driver_input_valid)
+    stalk_press = (physical_stalk_press if self.kick_supported and getattr(carstate, 'turnSignalDriverValid', False)
+                   else self.boundary_indicator.filter_lamp(physical_stalk_press))
     lever = getattr(carstate, "blinkerLever", 0)
     forced_turn = self.lever_forced_turn.update(lever, getattr(carstate, "blinkerLamp", 0))
     if self.lever_wait.update(self.laneChangeLeverWait, stalk_press, lever, driver_st, self.lane_change_state,
@@ -849,7 +883,7 @@ class DesireHelper:
     if ((self.carrot_lane_change_count > 0 or self._auto_app_direction) and previous == LaneChangeState.off and
         self.lane_change_state == LaneChangeState.preLaneChange):
       self._auto_lane_completed = False
-    common = (self.tesla_auto_signals and carstate.canValid and not carstate.trailerConnected and
+    common = (self.tesla_auto_signals and not getattr(carstate, "cruiseCancelState", False) and carstate.canValid and not carstate.trailerConnected and
                  not getattr(carstate, "vehicleSensorsInvalid", False) and
                  str(getattr(carstate, "gearShifter", "drive")) == "drive" and carstate.turnSignalDriverValid and
                  not driver_st and not self._manual_signal_direction and
