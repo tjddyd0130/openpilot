@@ -14,6 +14,8 @@ pub struct LkasInput<'a> {
     pub steer_req: bool,
     pub torque_fault: bool,
     pub sys_warning: bool,
+    /// KIA_EV_SK3: show the car's own keep-hands-on-wheel cluster warning.
+    pub noact_warning: bool,
     pub sys_state: f64,
     pub enabled: bool,
     pub left_lane: bool,
@@ -117,6 +119,9 @@ pub fn lkas(
         if get(&data, "CF_Lkas_SysWarning")? != 0. {
             data.insert("CF_Lkas_LdwsSysState".into(), 3.);
         }
+    }
+    if i.noact_warning {
+        data.insert("CF_Lkas_SysWarning".into(), 4.);
     }
     data.insert("CF_Lkas_Chksum".into(), 0.);
     let frame = writer.frame("LKAS11", 0, &data, None)?;

@@ -18,6 +18,8 @@ pub struct Command {
     pub stopping: bool,
     pub speed: f64,
     pub warning: bool,
+    /// KIA_EV_SK3: lateral is on but the MDPS has not applied our torque for 1 s while moving.
+    pub noact_warning: bool,
     pub sys_state: f64,
     pub lane_warning: [f64; 2],
 }
@@ -27,6 +29,10 @@ pub struct Steering {
     pub torque: f64,
     pub angle: f64,
     count: i32,
+    /// KIA_EV_SK3: frames the MDPS has not applied our torque while lateral is on.
+    mdps_noact_frames: u32,
+    /// KIA_EV_SK3: the same while moving, for the cluster warning.
+    lkas_noact_frames: u32,
     pub authority: AngleAuthority,
     active_carrot: i16,
     haptic_end: i64,
@@ -75,10 +81,35 @@ impl Steering {
             &mut self.count,
             settings.max_angle_frames,
         );
-        let request = if state.config.flags & f::ANGLE_CONTROL != 0 {
+        // KIA_EV_SK3 (carrot-wip-tj): this MDPS drops the whole overlay at each 2-frame
+        // request cut above 85 degrees and has to latch again, so it cycled through
+        // every sharp turn; the >90 degree EPS fault the cut prevents was never seen on
+        // this car. Keep the request steady.
+        let sk3 = state.config.candidate == "KIA_EV_SK3";
+        let request = if state.config.flags & f::ANGLE_CONTROL != 0 || sk3 {
             lat
         } else {
             request
+        };
+        // KIA_EV_SK3: the MDPS accepts the overlay only when the requested torque is
+        // near zero at its check (every observed latch was at |torque| <= 9, a steady
+        // 30..409 was refused indefinitely). While it is not applying our torque, ask
+        // with zero torque and a steady request bit, then ramp up from zero.
+        let noact = sk3 && lat && !state.mdps_toi_active;
+        self.mdps_noact_frames = if noact {
+            self.mdps_noact_frames.saturating_add(1)
+        } else {
+            0
+        };
+        self.lkas_noact_frames = if noact && f64::from(cs.get_v_ego_raw()) >= 2. {
+            self.lkas_noact_frames.saturating_add(1)
+        } else {
+            0
+        };
+        let torque = if self.mdps_noact_frames >= 10 && state.config.flags & f::ANGLE_CONTROL == 0 {
+            0.
+        } else {
+            torque
         };
         let angle = limits::angle_limit(AngleInput {
             desired: f64::from(actuators.get_steering_angle_deg()),
@@ -209,6 +240,7 @@ impl Steering {
                 == car_control::actuators::LongControlState::Stopping,
             speed: f64::from(hud.get_set_speed()) * if state.metric { 3.6 } else { 1. / 0.44704 },
             warning,
+            noact_warning: self.lkas_noact_frames >= 100,
             sys_state,
             lane_warning,
         })

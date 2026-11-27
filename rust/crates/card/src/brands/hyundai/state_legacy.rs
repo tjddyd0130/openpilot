@@ -8,6 +8,9 @@ use super::{
 use openpilot_cereal::car_capnp::car_state;
 use openpilot_control_policy::math::clip;
 
+/// KIA_EV_SK3: frames TCS13 ACCEnable must stay non-zero before accFaulted.
+const ACC_FAULT_DEBOUNCE_FRAMES: u8 = 7;
+
 fn pt(state: &mut State, input: (&str, &str), now: u64) -> Result<f64, Error> {
     state.inputs.signal(Channel::Pt, input.0, input.1, now)
 }
@@ -72,6 +75,7 @@ pub fn update(state: &mut State, mut ret: car_state::Builder<'_>, now: u64) -> R
         pt(state, ("MDPS12", "CF_Mdps_ToiUnavail"), now)? != 0.
             || pt(state, ("MDPS12", "CF_Mdps_ToiFlt"), now)? != 0.,
     );
+    state.mdps_toi_active = pt(state, ("MDPS12", "CF_Mdps_ToiActive"), now)?.round() != 0.;
     let mut cruise = ret.reborrow().init_cruise_state();
     if state.config.longitudinal {
         cruise.set_available(state.main_enabled && state.monitor.count >= 200);
@@ -154,7 +158,20 @@ pub fn update(state: &mut State, mut ret: car_state::Builder<'_>, now: u64) -> R
         ret.set_parking_brake(pt(state, ("TCS13", "PBRAKE_ACT"), now)? == 1.);
         ret.set_esp_disabled(pt(state, ("TCS11", "TCS_PAS"), now)? == 1.);
         ret.set_esp_active(pt(state, ("TCS11", "ABS_ACT"), now)? == 1.);
-        ret.set_acc_faulted(pt(state, ("TCS13", "ACCEnable"), now)? != 0.);
+        let acc_disabled = pt(state, ("TCS13", "ACCEnable"), now)? != 0.;
+        if state.config.candidate == "KIA_EV_SK3" {
+            // KIA_EV_SK3 (carrot-wip-tj): ACCEnable blips non-zero for 1-2 frames on
+            // openpilot longitudinal with no real fault. Report it only after
+            // ACC_FAULT_DEBOUNCE_FRAMES in a row (100 Hz, ~70 ms).
+            state.acc_fault_frames = if acc_disabled {
+                (state.acc_fault_frames + 1).min(ACC_FAULT_DEBOUNCE_FRAMES)
+            } else {
+                0
+            };
+            ret.set_acc_faulted(state.acc_fault_frames >= ACC_FAULT_DEBOUNCE_FRAMES);
+        } else {
+            ret.set_acc_faulted(acc_disabled);
+        }
         ret.set_brake_lights(pt(state, ("TCS13", "BrakeLight"), now)? != 0. || brake);
     }
     if pedal.is_some() {

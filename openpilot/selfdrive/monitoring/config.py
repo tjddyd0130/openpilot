@@ -13,4 +13,7 @@ def configure_monitoring(params, environ=None):
     if params.get("CarrotVisionEnabled") is None:
       params.put_bool("CarrotVisionEnabled", params.get_int("DisableDM") == 2)
     params.put_int("DriverMonitoringMode", 0)
+  # tj: carry a legacy DisableDM 1/2 choice into the persistent DM off switch once.
+  if params.get("DriverMonitoringEnabled") is None and params.get_int("DisableDM") != 0:
+    params.put_bool("DriverMonitoringEnabled", False)
   env.pop("CARROT_DM_MODE", None)  # Retired startup latch must not override live Params.

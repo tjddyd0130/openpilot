@@ -123,6 +123,14 @@ pub fn configure_monitoring(params: &impl Parameters) -> Result<(), Error> {
         }
         params.put("DriverMonitoringMode", b"0")?;
     }
+    // carrot-wip-tj: carry a legacy DisableDM 1/2 choice into the persistent DM switch once.
+    if params.get("DriverMonitoringEnabled")?.is_none() {
+        if let Some(old) = params.get("DisableDM")? {
+            if openpilot_manager_catalog::integer_value("DisableDM", &old)? != 0 {
+                params.put_bool("DriverMonitoringEnabled", false)?;
+            }
+        }
+    }
     Ok(())
 }
 

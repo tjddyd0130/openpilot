@@ -84,6 +84,10 @@ pub struct State {
     /// Comma Pedal sensor state and OEM cruise blocking (Ray EV adapter).
     pub pedal: super::pedal::State,
     pub pedal_cruise_blocked: bool,
+    /// KIA_EV_SK3: MDPS12 CF_Mdps_ToiActive, the MDPS is applying our torque.
+    pub mdps_toi_active: bool,
+    /// KIA_EV_SK3: consecutive frames TCS13 ACCEnable was non-zero.
+    pub acc_fault_frames: u8,
     pub gear_values: BTreeMap<i64, String>,
     pub capabilities: Capabilities,
     pub time_zone: Option<&'static str>,
@@ -193,6 +197,8 @@ impl State {
             scc_hold: false,
             pedal: super::pedal::State::default(),
             pedal_cruise_blocked: true,
+            mdps_toi_active: true,
+            acc_fault_frames: 0,
             gear_values,
             capabilities,
             time_zone: None,
