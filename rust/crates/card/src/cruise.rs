@@ -258,7 +258,10 @@ impl CruiseCarrot {
             self.s.v_cruise_kph = speed.clip(self.s._cruise_speed_min, self.s._cruise_speed_max);
             self.s.v_cruise_cluster_kph = self.s.v_cruise_kph;
             // KIA_EV_SK3 (carrot-wip-tj): main cruise ON -> OFF also ends always-on lateral.
-            if self.s.cruise_state_available_last && self.fingerprint == "KIA_EV_SK3" {
+            if self.s.cruise_state_available_last
+                && self.fingerprint == "KIA_EV_SK3"
+                && self.openpilot_longitudinal
+            {
                 self.s._lat_enabled = false;
                 self.add_log("Lateral disabled (main cruise off)");
             }

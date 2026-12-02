@@ -159,7 +159,7 @@ pub fn update(state: &mut State, mut ret: car_state::Builder<'_>, now: u64) -> R
         ret.set_esp_disabled(pt(state, ("TCS11", "TCS_PAS"), now)? == 1.);
         ret.set_esp_active(pt(state, ("TCS11", "ABS_ACT"), now)? == 1.);
         let acc_disabled = pt(state, ("TCS13", "ACCEnable"), now)? != 0.;
-        if state.config.candidate == "KIA_EV_SK3" {
+        if state.config.candidate == "KIA_EV_SK3" && state.config.longitudinal {
             // KIA_EV_SK3 (carrot-wip-tj): ACCEnable blips non-zero for 1-2 frames on
             // openpilot longitudinal with no real fault. Report it only after
             // ACC_FAULT_DEBOUNCE_FRAMES in a row (100 Hz, ~70 ms).
