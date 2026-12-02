@@ -671,7 +671,7 @@ class CarState(CarStateBase):
       ret.espDisabled = cp.vl["TCS11"]["TCS_PAS"] == 1
       ret.espActive = cp.vl["TCS11"]["ABS_ACT"] == 1
       # 0 ACC CONTROL ENABLED, 1-3 ACC CONTROL DISABLED
-      if self.CP.carFingerprint == CAR.KIA_EV_SK3:
+      if self.CP.carFingerprint == CAR.KIA_EV_SK3 and self.CP.openpilotLongitudinalControl:
         # KIA_EV_SK3: ACCEnable blips non-zero for 1-2 frames on openpilot-long, debounce it
         if cp.vl["TCS13"]["ACCEnable"] != 0:
           self.acc_fault_frames = min(self.acc_fault_frames + 1, ACC_FAULT_DEBOUNCE_FRAMES)

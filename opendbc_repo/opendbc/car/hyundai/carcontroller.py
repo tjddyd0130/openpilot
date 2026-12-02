@@ -212,6 +212,9 @@ class CarController(CarControllerBase):
     self.angle_limit_counter = 0
     self.lkas_noact_frames = 0
     self.mdps_noact_frames = 0
+    # KIA_EV_SK3 fixes were measured on an openpilot-longitudinal (wiring mod) car only;
+    # a stock-SCC SK3 keeps the generic behaviour.
+    self.sk3_long = CP.carFingerprint == CAR.KIA_EV_SK3 and CP.openpilotLongitudinalControl
 
     self.accel_last = 0
     self.accel_value_last = 0.0
@@ -432,7 +435,7 @@ class CarController(CarControllerBase):
     self.angle_limit_counter, apply_steer_req = common_fault_avoidance(abs(CS.out.steeringAngleDeg) >= MAX_ANGLE, CC.latActive,
                                                                        self.angle_limit_counter, self.max_angle_frames,
                                                                        MAX_ANGLE_CONSECUTIVE_FRAMES)
-    if self.car_fingerprint == CAR.KIA_EV_SK3:
+    if self.sk3_long:
       # The generic >85deg guard cuts the request 2 frames (with ToiFlt=1) about once per
       # second while the angle stays large. This MDPS is request-bit sensitive: each cut
       # drops the whole overlay, causing latch/drop cycling through every turn — while the
@@ -614,7 +617,7 @@ class CarController(CarControllerBase):
     # limits push our torque to ~0. So while the MDPS is not applying our torque (ToiActive=0,
     # torque ignored anyway), request with ZERO torque so its next evaluation accepts, then
     # ramp up from zero after the latch. Request bit stays steadily 1 (no knocking).
-    if self.car_fingerprint == CAR.KIA_EV_SK3 and CC.latActive and \
+    if self.sk3_long and CC.latActive and \
        int(round(getattr(CS, "steer_state", 1))) == 0:
       self.mdps_noact_frames += 1
     else:
@@ -626,7 +629,7 @@ class CarController(CarControllerBase):
     torque_fault = CC.latActive and not apply_steer_req
 
     # cluster "keep hands on wheel" warning while lat is active but the MDPS is not applying
-    if self.car_fingerprint == CAR.KIA_EV_SK3 and CC.latActive and \
+    if self.sk3_long and CC.latActive and \
        CS.out.vEgoRaw >= 2.0 and int(round(getattr(CS, "steer_state", 1))) == 0:
       self.lkas_noact_frames += 1
     else:
