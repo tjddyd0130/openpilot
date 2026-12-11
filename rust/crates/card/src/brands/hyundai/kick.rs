@@ -33,6 +33,18 @@ use serde_json::json;
 use std::collections::VecDeque;
 
 const LEVER: u32 = 0x3c1;
+/// Parked Kick test (1 left, 2 right): the same output path as a driving
+/// request, 3 s in P with the car standing and not engaged.
+pub const TEST_KEY: &str = "CanfdBlinkerKickTest";
+const TEST_LENGTH: f64 = 3.0;
+/// No-stock Kick: no stock SPAS frame for this long before and while sending.
+const NO_STOCK_QUIET: f64 = 1.0;
+/// Zero-direction tail after each no-stock session: 0.3 s at 50 Hz.
+const NO_STOCK_TAIL_FRAMES: u32 = 15;
+/// No-stock SPAS2 runs: at most 0.45 s on, then at least 0.1 s off
+/// (10 ms calls). 20 ms gaps do not reset the ESC's timer, 0.1 s does.
+const BURST_ON_CALLS: u32 = 45;
+const BURST_OFF_CALLS: u32 = 10;
 /// `10 03`: extended session; `28 83 01`: communication control off,
 /// no response requested; `10 01`: default session.
 const APRK_COM_DISABLE: [u8; 8] = [0x03, 0x28, 0x83, 0x01, 0, 0, 0, 0];
@@ -95,10 +107,20 @@ pub struct Kick {
     kick_setting: bool,
     onroad: bool,
     kick_mode: i32,
+    /// `CanfdBlinkerKickTest`: 1 left / 2 right, one parked 3 s run.
+    test_setting: i32,
+    test_armed: bool,
+    test_until: f64,
+    test_serial: u32,
+    /// `idle`, `test_running`, `test_done`, `test_stopped`, `test_refused`.
+    pub test_status: &'static str,
     // CAN timing for the APRK handshake (carstate `_update_aprk`).
     can_at: f64,
     stock_at: f64,
     ack_at: f64,
+    /// The parking ECU refused communication control (`7F 28`): it keeps its
+    /// own SPAS stream (EV6 HDA2 11-30/12-01: `7F 28 22`, conditionsNotCorrect).
+    nack_at: f64,
     // carcontroller `aprk_blinkers`.
     pub aprk: Aprk,
     aprk_frame: u32,
@@ -109,6 +131,22 @@ pub struct Kick {
     /// The direction this cycle's request asks for (3 left, 4 right, 0).
     pub direction: u8,
     pub output_ready: bool,
+    /// `CanfdBlinkerKickNoLever` on a car with stock SPAS but no 0x3C1
+    /// (Tucson HDA1, 11-26): no verified lever. The lamp is kept from reading
+    /// back as the driver by the ownership journal + isolation mask (`isolate`,
+    /// unchanged), and drivingd treats the car as an external-output car.
+    pub no_lever: bool,
+    /// `CanfdBlinkerKickNoStock` on a car with no stock SPAS sender at all
+    /// (Niro HEV 2nd gen, 12-01): no APRK handshake, SPAS sent directly at
+    /// the stock 50 Hz while no stock frame is seen, and every session ends
+    /// with zero-direction frames (the body controller replays the last
+    /// direction it saw otherwise; owner's IONIQ 5 PE, 11-16).
+    pub no_stock: bool,
+    /// Zero-direction SPAS2 frames left to send after a no-stock session.
+    tail_left: u32,
+    /// The current SPAS2 run started / the last SPAS2 went out (10 ms calls).
+    burst_start: u32,
+    last_spas2: Option<u32>,
 }
 
 impl Kick {
@@ -145,9 +183,15 @@ impl Kick {
             kick_setting: false,
             onroad: false,
             kick_mode: 1,
+            test_setting: 0,
+            test_armed: true,
+            test_until: 0.,
+            test_serial: 0,
+            test_status: "idle",
             can_at: 0.,
             stock_at: 0.,
             ack_at: 0.,
+            nack_at: 0.,
             aprk: Aprk::Idle,
             aprk_frame: 0,
             aprk_at: 0.,
@@ -156,6 +200,11 @@ impl Kick {
             aprk_request_id: None,
             direction: 0,
             output_ready: false,
+            no_lever: false,
+            no_stock: false,
+            tail_left: 0,
+            burst_start: 0,
+            last_spas2: None,
         }
     }
 
@@ -170,6 +219,22 @@ impl Kick {
         self.onroad = settings.get_bool("IsOnroad").unwrap_or(false);
         self.kick_mode =
             super::parameters::setting_int(settings, "CanfdBlinkerKickMode").unwrap_or(1);
+        self.test_setting = super::parameters::setting_int(settings, TEST_KEY).unwrap_or(0);
+    }
+
+    /// The parked test runs (or is winding down) this cycle.
+    pub fn testing(&self) -> bool {
+        self.test_until > 0.
+    }
+
+    fn end_test(&mut self, status: &'static str, settings: &Params) {
+        self.test_status = status;
+        self.test_until = 0.;
+        self.request_id = None;
+        self.request_side = 0;
+        self.accepted_id = None;
+        self.direction = 0;
+        let _ = settings.put(TEST_KEY, b"0");
     }
 
     fn enabled(&self) -> bool {
@@ -200,6 +265,13 @@ impl Kick {
                     && frame.data[2] == 0x03
                 {
                     self.ack_at = self.ack_at.max(received);
+                } else if frame.address == spas::RESPONSE
+                    && (frame.bus == ecan || frame.bus == self.bus.acan)
+                    && frame.data.len() >= 3
+                    && frame.data[1] == 0x7f
+                    && frame.data[2] == 0x28
+                {
+                    self.nack_at = self.nack_at.max(received);
                 }
             }
         }
@@ -284,6 +356,10 @@ impl Kick {
                 }
             }
         }
+        if self.no_lever {
+            // No lever message on this car: keep the stock carState fields.
+            return;
+        }
         let valid =
             exclusive && self.driver_direction.is_some() && fresh(self.driver_stamp, now, 0.35);
         cs.set_turn_signal_driver_valid(valid);
@@ -310,13 +386,22 @@ impl Kick {
         // Ten advancing CRC-valid stock frames before a new request. During
         // an admitted session the ECU may go quiet; the independent lever
         // message must stay fresh throughout.
-        let stock_ready = self.contract.stock_ready(now);
-        if self.request_id.is_none() {
+        // No stock sender: nothing to collide with as long as none appears.
+        let stock_ready = if self.no_stock {
+            !fresh(self.stock_at, now, NO_STOCK_QUIET)
+        } else {
+            self.contract.stock_ready(now)
+        };
+        if self.request_id.is_none() || (self.no_stock && !stock_ready) {
             self.contract_admitted = stock_ready;
         }
         let driver_active = self.driver_direction.is_some_and(|d| d != 0)
             || fresh(self.driver_pressed_at, now, 0.2);
-        let driver_valid = self.driver_direction.is_some() && fresh(self.driver_stamp, now, 0.35);
+        // Without a lever message there is nothing to verify; the driver's
+        // lever and hazard show up as lamps, which `request` and `feedback`
+        // treat as an override.
+        let driver_valid = self.no_lever
+            || (self.driver_direction.is_some() && fresh(self.driver_stamp, now, 0.35));
         self.output_ready =
             enabled && self.owner.held && self.contract_admitted && driver_valid && !driver_active;
         self.output_ready
@@ -354,6 +439,18 @@ impl Kick {
             .get_gear_shifter()
             .unwrap_or(car_state::GearShifter::Unknown);
         let (left, right) = (cs.get_left_blinker(), cs.get_right_blinker());
+        // Parked test: P, standing, not engaged. Panda's Kick checks look at
+        // the SPAS content only, so this is the driving path with the gear
+        // gate opened for 3 s; nothing can change lanes at a standstill.
+        let parked = gear == car_state::GearShifter::Park
+            && cs.get_v_ego() == 0.
+            && cs.get_standstill()
+            && cs.get_can_valid()
+            && initialized
+            && !cs.get_cruise_state().map_or(true, |c| c.get_enabled());
+        if let Some(direction) = self.park_test(enabled, parked, (left, right), now, settings) {
+            return Ok(direction);
+        }
         self.ready = enabled
             && self.output_ready
             && initialized
@@ -421,6 +518,49 @@ impl Kick {
         Ok(self.direction)
     }
 
+    /// `CanfdBlinkerKickTest`: start on the setting's edge when parked and
+    /// ready, run 3 s, stop on leaving that or hazards. `Some(direction)`
+    /// while the test owns this cycle.
+    fn park_test(
+        &mut self,
+        enabled: bool,
+        parked: bool,
+        (left, right): (bool, bool),
+        now: f64,
+        settings: &Params,
+    ) -> Option<u8> {
+        if !matches!(self.test_setting, 1 | 2) {
+            self.test_armed = true;
+        } else if self.test_armed {
+            self.test_armed = false;
+            if enabled && self.output_ready && parked && !(left || right) && !self.testing() {
+                self.test_serial += 1;
+                self.request_id = Some(format!("kick-park-test:{}", self.test_serial));
+                self.request_side = if self.test_setting == 1 { 3 } else { 4 };
+                self.request_started = now;
+                self.tapping = false;
+                self.first_sent = None;
+                self.accepted_id = None;
+                self.test_until = now + TEST_LENGTH;
+                self.test_status = "test_running";
+            } else {
+                self.end_test("test_refused", settings);
+            }
+        }
+        if !self.testing() {
+            return None;
+        }
+        if now >= self.test_until {
+            self.end_test("test_done", settings);
+        } else if !(enabled && self.output_ready && parked) || (left && right) {
+            self.end_test("test_stopped", settings);
+        } else {
+            self.ready = true;
+            self.direction = self.request_side;
+        }
+        Some(self.direction)
+    }
+
     /// carcontroller `aprk_blinkers`, every 10 ms on a CAN-FD car.
     pub fn aprk_blinkers(
         &mut self,
@@ -439,8 +579,11 @@ impl Kick {
             .get_gear_shifter()
             .unwrap_or(car_state::GearShifter::Unknown)
             == car_state::GearShifter::Drive;
-        let want =
-            self.enabled() && self.output_ready && matches!(direction, 3 | 4) && drive && !opposite;
+        let want = self.enabled()
+            && self.output_ready
+            && matches!(direction, 3 | 4)
+            && (drive || self.testing())
+            && !opposite;
         let uds = |data: [u8; 8], buses: &[u8]| {
             buses
                 .iter()
@@ -458,6 +601,32 @@ impl Kick {
             self.aprk = Aprk::Idle;
             self.aprk_buses.clear();
             self.aprk_request_id.clone_from(&self.request_id);
+        }
+        if self.no_stock {
+            // SPAS2 only, direct at 50 Hz, in 0.45 s bursts with 0.1 s gaps,
+            // then the zero tail under the same rule. The ESC raises TCS
+            // ACCEnable ("check forward safety", accFaulted) after ~0.5 s
+            // of continuous SPAS2 (Niro HEV 12-01, every session; Sorento
+            // 11-19/20, cleared by the same bursts, joongyu01 67c78a653).
+            self.aprk_buses.clear();
+            if want {
+                self.aprk = Aprk::Active;
+                self.aprk_acked = false;
+                self.tail_left = NO_STOCK_TAIL_FRAMES;
+                out.extend(self.burst_spas2(writer, frame, direction)?);
+            } else if self.tail_left > 0 {
+                let sent = self.burst_spas2(writer, frame, 0)?;
+                if !sent.is_empty() {
+                    self.tail_left -= 1;
+                }
+                out.extend(sent);
+                if self.tail_left == 0 {
+                    self.aprk = Aprk::Idle;
+                }
+            } else {
+                self.aprk = Aprk::Idle;
+            }
+            return Ok(out);
         }
         let side = if want { direction } else { 0 };
         let now = self.can_at;
@@ -502,8 +671,24 @@ impl Kick {
                     self.aprk_frame = frame;
                     self.aprk_at = now;
                     self.aprk_acked = true;
-                } else if frame.wrapping_sub(self.aprk_frame) >= APRK_REPLY_FRAMES {
-                    return Ok(give_back(self, out));
+                } else if (self.nack_at >= self.aprk_at && self.nack_at > 0.)
+                    || frame.wrapping_sub(self.aprk_frame) >= APRK_REPLY_FRAMES
+                {
+                    if self.kick_mode == 0 {
+                        // Mode 0 lights only behind a silenced ECU.
+                        return Ok(give_back(self, out));
+                    }
+                    // The ECU took the session but refused to go quiet, or
+                    // stayed on the bus (EV6 HDA2: 7F 28 22, stock SPAS kept
+                    // coming; every request ended here with no lamp). Hand
+                    // the session back now and send behind the stock frames,
+                    // as when it never answers.
+                    out.extend(uds(spas::DEFAULT, &self.aprk_buses));
+                    self.aprk_buses.clear();
+                    self.aprk = Aprk::Active;
+                    self.aprk_frame = frame;
+                    self.aprk_at = now;
+                    self.aprk_acked = false;
                 }
             }
             Aprk::Active => {
@@ -526,9 +711,35 @@ impl Kick {
         Ok(out)
     }
 
+    /// One SPAS2 (BLINKER_CONTROL `direction`: 0, 3 or 4) at 50 Hz inside
+    /// the burst rule; nothing while a run is spent and its gap not over.
+    fn burst_spas2(
+        &mut self,
+        writer: &mut CanWriter,
+        frame: u32,
+        direction: u8,
+    ) -> Result<Vec<Frame>, Error> {
+        let since_last = self
+            .last_spas2
+            .map_or(u32::MAX, |last| frame.wrapping_sub(last));
+        if since_last >= BURST_OFF_CALLS {
+            self.burst_start = frame; // the gap reset the ESC timer: new run
+        }
+        if frame.wrapping_sub(self.burst_start) >= BURST_ON_CALLS
+            || !frame.wrapping_sub(self.burst_start).is_multiple_of(2)
+        {
+            return Ok(Vec::new());
+        }
+        self.last_spas2 = Some(frame);
+        Ok(canfd_maintenance::spas(writer, self.bus, [direction == 3, direction == 4])?
+            .into_iter()
+            .filter(|f| f.address == 0x16a)
+            .collect())
+    }
+
     /// Whether the APRK path still has to run (or give the ECU back).
     pub fn aprk_running(&self) -> bool {
-        self.enabled() || self.aprk != Aprk::Idle
+        self.enabled() || self.aprk != Aprk::Idle || self.tail_left > 0
     }
 
     /// carrot `isolate`: SPAS frames go out only after modeld acknowledged
@@ -539,7 +750,9 @@ impl Kick {
         isolation_mask: Option<u8>,
         now: f64,
     ) -> Vec<Frame> {
-        if !self.configured {
+        if !self.configured || self.testing() {
+            // The parked test needs no lamp isolation: nothing can change
+            // lanes at a standstill in P.
             return frames;
         }
         let directions: Vec<u8> = frames
@@ -597,7 +810,8 @@ impl Kick {
         if self.worker.is_some() && now >= self.feedback_at {
             let driver = cs.get_blinker_lever() != 0
                 || self.driver_direction.is_some_and(|d| d != 0)
-                || now - self.driver_pressed_at < 0.2;
+                || now - self.driver_pressed_at < 0.2
+                || (self.no_lever && cs.get_left_blinker() && cs.get_right_blinker());
             let accepted = if self.ready {
                 self.accepted_id.clone()
             } else {
@@ -663,6 +877,328 @@ mod tests {
         kick.driver_stamp = 10.;
         assert!(!kick.update(true, 10.01), "lever held");
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Stock SPAS1/SPAS2 at 50 Hz with advancing counters, as panda and the
+    /// contract want them.
+    fn stock(counter: u8, now: f64) -> Packet {
+        Packet {
+            mono_time: (now * 1e9) as u64,
+            frames: vec![
+                spas::frame(0x165, counter, None, 0),
+                spas::frame(0x16a, counter, None, 0),
+            ],
+        }
+    }
+
+    fn drive(no_lever: bool) -> (Kick, bool) {
+        let mut kick = Kick::new(true, bus());
+        let dir = std::env::temp_dir().join(format!(
+            "kick-nolever-{}-{no_lever}",
+            std::process::id()
+        ));
+        kick.owner = Owner::with_directory("CANFD Kick", dir.clone());
+        kick.kick_setting = true;
+        kick.onroad = true;
+        kick.no_lever = no_lever;
+        let mut lever_field = true;
+        let mut now = 10.;
+        kick.update(true, now);
+        for i in 0..15u8 {
+            now += 0.02;
+            let mut message = capnp::message::Builder::new_default();
+            let mut cs = message.init_root::<car_state::Builder<'_>>();
+            cs.set_can_valid(true);
+            cs.set_turn_signal_driver_valid(true);
+            kick.observe(&[stock(i, now)], cs.reborrow(), now);
+            lever_field = cs.reborrow_as_reader().get_turn_signal_driver_valid();
+            kick.update(true, now);
+        }
+        std::fs::remove_dir_all(&dir).ok();
+        (kick, lever_field)
+    }
+
+    #[test]
+    fn without_a_lever_the_stock_contract_alone_makes_it_ready() {
+        let (kick, field) = drive(true);
+        assert!(kick.output_ready, "no-lever Kick ready on the stock SPAS contract");
+        assert!(field, "carState lever fields left as the car reported them");
+        let (kick, field) = drive(false);
+        assert!(!kick.output_ready, "the verified-lever Kick still needs 0x3C1");
+        assert!(!field, "and owns the lever fields");
+    }
+
+    fn tester() -> (Kick, tempfile::TempDir, Params) {
+        let temp = tempfile::tempdir().unwrap();
+        let settings = Params::open(temp.path(), "d").unwrap();
+        let mut kick = Kick::new(true, bus());
+        kick.kick_setting = true;
+        kick.onroad = true;
+        kick.output_ready = true;
+        (kick, temp, settings)
+    }
+
+    fn set(kick: &mut Kick, settings: &Params, value: i32) {
+        settings.put(TEST_KEY, value.to_string().as_bytes()).unwrap();
+        kick.test_setting = value;
+    }
+
+    #[test]
+    fn park_test_runs_three_seconds_on_the_edge_then_clears() {
+        let (mut kick, _t, settings) = tester();
+        assert_eq!(kick.park_test(true, true, (false, false), 10., &settings), None);
+        set(&mut kick, &settings, 2);
+        assert_eq!(kick.park_test(true, true, (false, false), 10., &settings), Some(4));
+        assert_eq!(kick.test_status, "test_running");
+        assert!(kick.request_id.is_some());
+        assert_eq!(kick.park_test(true, true, (false, true), 11.5, &settings), Some(4), "own lamp is fine");
+        assert_eq!(kick.park_test(true, true, (false, false), 13.0, &settings), Some(0));
+        assert_eq!(kick.test_status, "test_done");
+        assert!(kick.request_id.is_none());
+        assert_eq!(settings.get(TEST_KEY).unwrap().unwrap(), b"0");
+        // the setting still reads 2 until refresh: no second run without a new edge
+        assert_eq!(kick.park_test(true, true, (false, false), 13.1, &settings), None);
+        set(&mut kick, &settings, 0);
+        assert_eq!(kick.park_test(true, true, (false, false), 13.2, &settings), None);
+        set(&mut kick, &settings, 1);
+        assert_eq!(kick.park_test(true, true, (false, false), 13.3, &settings), Some(3));
+    }
+
+    #[test]
+    fn park_test_refuses_or_stops_outside_the_parked_ready_state() {
+        for (enabled, ready, parked, lamps) in [
+            (false, true, true, (false, false)),
+            (true, false, true, (false, false)),
+            (true, true, false, (false, false)),
+            (true, true, true, (true, false)),
+        ] {
+            let (mut kick, _t, settings) = tester();
+            kick.output_ready = ready;
+            set(&mut kick, &settings, 1);
+            assert_eq!(kick.park_test(enabled, parked, lamps, 10., &settings), None);
+            assert_eq!(kick.test_status, "test_refused");
+            assert_eq!(settings.get(TEST_KEY).unwrap().unwrap(), b"0");
+        }
+        for stop in ["gear", "hazard", "ready"] {
+            let (mut kick, _t, settings) = tester();
+            set(&mut kick, &settings, 1);
+            assert_eq!(kick.park_test(true, true, (false, false), 10., &settings), Some(3));
+            let (parked, lamps) = match stop {
+                "gear" => (false, (true, false)),
+                "hazard" => (true, (true, true)),
+                _ => {
+                    kick.output_ready = false;
+                    (true, (true, false))
+                }
+            };
+            assert_eq!(kick.park_test(true, parked, lamps, 10.5, &settings), Some(0), "{stop}");
+            assert_eq!(kick.test_status, "test_stopped");
+        }
+    }
+
+    #[test]
+    fn park_test_frames_skip_the_isolation_wait() {
+        let (mut kick, _t, settings) = tester();
+        set(&mut kick, &settings, 1);
+        kick.park_test(true, true, (false, false), 10., &settings);
+        let frame = spas::frame(0x16a, 1, Some(spas::Direction::Left), 0);
+        assert_eq!(kick.isolate(vec![frame], None, 10.1).len(), 1);
+    }
+
+    fn waiting_after_a_refused_quiet(mode: i32) -> (Kick, CanWriter) {
+        let writer = CanWriter::new(
+            &std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../../opendbc_repo/opendbc/dbc/hyundai_canfd_generated.dbc"),
+        )
+        .unwrap();
+        let mut kick = Kick::new(true, bus());
+        kick.kick_setting = true;
+        kick.onroad = true;
+        kick.output_ready = true;
+        kick.kick_mode = mode;
+        kick.direction = 3;
+        kick.request_id = Some("lane".into());
+        kick.aprk_request_id = Some("lane".into());
+        kick.aprk = Aprk::WaitQuiet;
+        kick.aprk_buses = vec![0, 1];
+        kick.aprk_frame = 0;
+        kick.aprk_at = 1.0;
+        // EV6 HDA2 12-01: 50 03 to the session, 7F 28 22 to the quiet
+        // request, the stock SPAS stream never stops.
+        kick.ack_at = 1.01;
+        kick.nack_at = 1.02;
+        kick.stock_at = 1.05;
+        kick.can_at = 1.05;
+        (kick, writer)
+    }
+
+    fn drive_cs() -> capnp::message::Builder<capnp::message::HeapAllocator> {
+        let mut message = capnp::message::Builder::new_default();
+        let mut cs = message.init_root::<car_state::Builder<'_>>();
+        cs.set_gear_shifter(car_state::GearShifter::Drive);
+        message
+    }
+
+    #[test]
+    fn a_refused_quiet_falls_back_to_the_piggyback_in_mode_1() {
+        let (mut kick, mut writer) = waiting_after_a_refused_quiet(1);
+        let message = drive_cs();
+        let cs = message.get_root_as_reader::<car_state::Reader<'_>>().unwrap();
+        let out = kick.aprk_blinkers(&mut writer, cs, 3).unwrap();
+        assert_eq!(kick.aprk, Aprk::Active);
+        assert!(!kick.aprk_acked);
+        assert!(kick.aprk_buses.is_empty(), "no tester present keeps it in session");
+        let back: Vec<u8> = out
+            .iter()
+            .filter(|f| f.address == spas::APRK && f.data[..3] == [0x02, 0x10, 0x01])
+            .map(|f| f.bus)
+            .collect();
+        assert_eq!(back, vec![0, 1], "the session is handed back on both buses");
+        let out = kick.aprk_blinkers(&mut writer, cs, 4).unwrap();
+        let spas2: Vec<&Frame> = out.iter().filter(|f| f.address == 0x16a).collect();
+        assert_eq!(spas2.len(), 1, "SPAS goes out behind the stock frames");
+        assert_eq!(spas2[0].data[16] >> 5, 3, "left");
+        assert!(out.iter().all(|f| f.address != spas::APRK));
+    }
+
+    #[test]
+    fn a_refused_quiet_still_gives_up_in_mode_0() {
+        let (mut kick, mut writer) = waiting_after_a_refused_quiet(0);
+        let message = drive_cs();
+        let cs = message.get_root_as_reader::<car_state::Reader<'_>>().unwrap();
+        kick.aprk_blinkers(&mut writer, cs, 3).unwrap();
+        assert_eq!(kick.aprk, Aprk::Failed);
+        assert!(kick
+            .aprk_blinkers(&mut writer, cs, 4)
+            .unwrap()
+            .iter()
+            .all(|f| f.address != 0x16a && f.address != 0x165));
+    }
+
+    #[test]
+    fn an_answered_quiet_still_waits_for_the_stream_to_stop() {
+        let (mut kick, mut writer) = waiting_after_a_refused_quiet(1);
+        kick.nack_at = 0.;
+        let message = drive_cs();
+        let cs = message.get_root_as_reader::<car_state::Reader<'_>>().unwrap();
+        kick.aprk_blinkers(&mut writer, cs, 3).unwrap();
+        assert_eq!(kick.aprk, Aprk::WaitQuiet, "no refusal, still inside the 0.4 s");
+    }
+
+    fn no_stock_kick() -> (Kick, CanWriter) {
+        let writer = CanWriter::new(
+            &std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../../opendbc_repo/opendbc/dbc/hyundai_canfd_generated.dbc"),
+        )
+        .unwrap();
+        let mut kick = Kick::new(true, bus());
+        kick.kick_setting = true;
+        kick.onroad = true;
+        kick.no_lever = true;
+        kick.no_stock = true;
+        (kick, writer)
+    }
+
+    #[test]
+    fn no_stock_is_ready_only_while_no_stock_frame_is_seen() {
+        let (mut kick, _) = no_stock_kick();
+        let dir = std::env::temp_dir().join(format!("kick-nostock-{}", std::process::id()));
+        kick.owner = Owner::with_directory("CANFD Kick", dir.clone());
+        kick.update(true, 10.);
+        assert!(kick.update(true, 10.06), "lease held, no stock sender, no lever check");
+        kick.stock_at = 10.07;
+        kick.request_id = Some("lane".into());
+        assert!(!kick.update(true, 10.12), "a stock frame appeared: stop, even mid-request");
+        // the broken request stays down until it ends (request() drops it),
+        // then a quiet bus admits the next one
+        kick.stock_at = 8.0;
+        assert!(!kick.update(true, 10.2), "same request: no restart");
+        kick.request_id = None;
+        assert!(kick.update(true, 10.3));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn no_stock_sends_directly_at_50_hz_then_a_zero_tail() {
+        let (mut kick, mut writer) = no_stock_kick();
+        kick.output_ready = true;
+        kick.direction = 4;
+        kick.request_id = Some("turn".into());
+        kick.aprk_request_id = Some("turn".into());
+        let message = drive_cs();
+        let cs = message.get_root_as_reader::<car_state::Reader<'_>>().unwrap();
+        let mut sent = Vec::new();
+        for frame in 0..10u32 {
+            sent.extend(kick.aprk_blinkers(&mut writer, cs, frame).unwrap());
+        }
+        assert!(sent.iter().all(|f| f.address != spas::APRK), "no parking ECU to ask");
+        let right: Vec<&Frame> = sent.iter().filter(|f| f.address == 0x16a).collect();
+        assert_eq!(right.len(), 5, "every other 10 ms call");
+        assert!(right.iter().all(|f| f.data[16] >> 5 == 4));
+        assert_eq!(sent.iter().filter(|f| f.address == 0x165).count(), 0, "SPAS2 only");
+        // the request ends: 0.3 s of zero direction, then nothing
+        kick.direction = 0;
+        kick.request_id = None;
+        let mut tail = Vec::new();
+        for frame in 10..60u32 {
+            tail.extend(kick.aprk_blinkers(&mut writer, cs, frame).unwrap());
+        }
+        let zero: Vec<&Frame> = tail.iter().filter(|f| f.address == 0x16a).collect();
+        assert_eq!(zero.len(), 15, "0.3 s at 50 Hz");
+        assert!(zero.iter().all(|f| f.data[16] == 0));
+        assert_eq!(kick.aprk, Aprk::Idle);
+        assert!(!kick.aprk_running() || kick.enabled());
+    }
+
+    /// (first call, last call, frames) of each continuous SPAS2 run.
+    fn runs(calls: &[u32]) -> Vec<(u32, u32, usize)> {
+        let mut out: Vec<(u32, u32, usize)> = Vec::new();
+        for &c in calls {
+            match out.last_mut() {
+                Some(run) if c - run.1 < BURST_OFF_CALLS => {
+                    run.1 = c;
+                    run.2 += 1;
+                }
+                _ => out.push((c, c, 1)),
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn no_stock_spas2_never_runs_half_a_second() {
+        let (mut kick, mut writer) = no_stock_kick();
+        kick.output_ready = true;
+        kick.direction = 3;
+        kick.request_id = Some("park".into());
+        kick.aprk_request_id = Some("park".into());
+        let message = drive_cs();
+        let cs = message.get_root_as_reader::<car_state::Reader<'_>>().unwrap();
+        let mut calls = Vec::new();
+        for frame in 0..300u32 {
+            // the request ends at 2.0 s; the zero tail follows the same rule
+            if frame == 200 {
+                kick.direction = 0;
+                kick.request_id = None;
+            }
+            for f in kick.aprk_blinkers(&mut writer, cs, frame).unwrap() {
+                assert_eq!(f.address, 0x16a);
+                calls.push(frame);
+            }
+        }
+        let runs = runs(&calls);
+        assert!(runs.len() >= 4, "{runs:?}");
+        for (a, b, n) in &runs {
+            assert!(b - a < 45, "run of {} ms", (b - a) * 10);
+            assert!(*n <= 23);
+        }
+        for w in runs.windows(2) {
+            assert!(w[1].0 - w[0].1 >= BURST_OFF_CALLS, "gap {} ms", (w[1].0 - w[0].1) * 10);
+        }
+        let on = calls.iter().filter(|&&c| c < 200).count();
+        assert!(on >= 70, "about 80 % of 2 s at 50 Hz: {on}");
+        assert_eq!(calls.iter().filter(|&&c| c >= 200).count(), 15, "0.3 s of zero tail");
+        assert_eq!(kick.aprk, Aprk::Idle);
     }
 
     #[test]

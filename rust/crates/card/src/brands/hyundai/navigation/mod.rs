@@ -1,3 +1,4 @@
+pub mod curve;
 mod events;
 mod limits;
 pub mod policy;
@@ -29,19 +30,35 @@ pub struct Output {
     pub section_active: bool,
     pub available: bool,
     pub speed: f64,
+    pub curve: curve::CurveOutput,
 }
 
 pub struct Input<'a> {
     pub hda: Option<&'a Values>,
     pub position: Option<&'a Values>,
     pub segment: Option<&'a Values>,
+    /// PV5 0x099, used only for the curve route state.
+    pub curve_segment: Option<&'a Values>,
     pub profile: Option<&'a Values>,
     pub status: Option<&'a Values>,
+    pub proshort: Option<&'a Values>,
+    pub proshort_4b7: Option<&'a Values>,
+    pub ramp: Option<&'a Values>,
+    pub ramp_4b0: Option<&'a Values>,
+    pub stub: Option<&'a Values>,
     pub profile_timestamp: u64,
     pub position_timestamp: u64,
     pub segment_timestamp: u64,
     pub hda_timestamp: u64,
     pub status_timestamp: u64,
+    pub proshort_timestamp: u64,
+    pub proshort_4b7_timestamp: u64,
+    pub ramp_timestamp: u64,
+    pub ramp_4b0_timestamp: u64,
+    pub stub_timestamp: u64,
+    pub proshort_4b7_size: usize,
+    pub ramp_4b0_size: usize,
+    pub blinkers: [bool; 2],
     pub last_update: u64,
     pub pt_timeout: bool,
     pub alt_timeout: bool,
@@ -82,19 +99,22 @@ pub struct Navigation {
     pub school_uses_status: bool,
     pub pv5_section_previous: bool,
     pub pv5_completed_speed: f64,
+    pub curve: curve::CurveState,
     next_event: u64,
 }
 
 impl Navigation {
     pub fn new(wrapped: bool, ev4: bool, settings: &Params) -> Result<Self, Error> {
-        Ok(Self::with(
+        let mut nav = Self::with(
             wrapped,
             ev4,
             f64::from(setting_int(settings, "VehicleSpeedCameraDistanceTime")?.clamp(10, 200))
                 / 10.,
             setting_int(settings, "VehicleNaviCanControl")?.clamp(0, 3),
             settings.get_bool("VehicleNaviSchoolZoneControl")?,
-        ))
+        );
+        nav.curve.config = curve::CurveConfig::read(settings)?;
+        Ok(nav)
     }
 
     fn with(wrapped: bool, ev4: bool, distance_time: f64, mode: i32, school_control: bool) -> Self {
@@ -127,6 +147,7 @@ impl Navigation {
             school_uses_status: false,
             pv5_section_previous: false,
             pv5_completed_speed: 0.,
+            curve: curve::CurveState::default(),
             next_event: 0,
         }
     }
@@ -209,6 +230,7 @@ impl Navigation {
                 self.clear_school();
             }
         }
+        self.curve.config = curve::CurveConfig::read(settings)?;
         Ok(changed)
     }
 }
@@ -222,13 +244,27 @@ mod ev4_tests {
             hda: None,
             position: None,
             segment,
+            curve_segment: None,
             profile: None,
             status: None,
+            proshort: None,
+            proshort_4b7: None,
+            ramp: None,
+            ramp_4b0: None,
+            stub: None,
             profile_timestamp: 0,
             position_timestamp: 0,
             segment_timestamp: segment_ts,
             hda_timestamp: hda_ts,
             status_timestamp: 0,
+            proshort_timestamp: 0,
+            proshort_4b7_timestamp: 0,
+            ramp_timestamp: 0,
+            ramp_4b0_timestamp: 0,
+            stub_timestamp: 0,
+            proshort_4b7_size: 0,
+            ramp_4b0_size: 0,
+            blinkers: [false, false],
             last_update: segment_ts.max(hda_ts),
             pt_timeout: false,
             alt_timeout: false,
@@ -272,5 +308,41 @@ mod ev4_tests {
                 .expect("padding");
             assert_eq!(navigation.segment_timestamp, expected, "ev4 {ev4}");
         }
+    }
+
+    #[test]
+    fn curve_route_reset_does_not_touch_camera_route_reset() {
+        // route 1 with path index 0 and route 3 reset the curve input only; the
+        // camera/bump filter keeps resetting on recalculation (route 2) alone.
+        let path0 = segment([0, 0, 0x40, 0, 0, 0, 0, 0]);
+        let invalid = segment([0, 0, 0xC0, 0, 0, 0, 0, 0]);
+        let recalc = segment([0, 0, 0x80, 0, 0, 0, 0, 0]);
+        let mut navigation = Navigation::with(false, false, 3., 1, false);
+        navigation
+            .update_route(&input(Some(&path0), 100, 0))
+            .expect("path0");
+        navigation
+            .update_route(&input(Some(&invalid), 200, 0))
+            .expect("invalid");
+        assert_eq!(navigation.route_reset_timestamp, 0);
+        assert_eq!(navigation.curve.route_reset_timestamp, 200);
+        navigation
+            .update_route(&input(Some(&recalc), 300, 0))
+            .expect("recalc");
+        assert_eq!(navigation.route_reset_timestamp, 300);
+    }
+
+    #[test]
+    fn pv5_segment_feeds_only_the_curve_route() {
+        // route 1, path 8
+        let route = segment([0, 0, 0x41, 0, 0, 0, 0, 0]);
+        let mut navigation = Navigation::with(true, false, 3., 2, false);
+        let mut pv5 = input(None, 100, 0);
+        pv5.curve_segment = Some(&route);
+        navigation.update_route(&pv5).expect("pv5");
+        assert_eq!(navigation.curve.route_state, 1);
+        assert_eq!(navigation.curve.path_index, Some(8));
+        assert_eq!(navigation.route_path, None);
+        assert_eq!(navigation.segment_timestamp, 0);
     }
 }

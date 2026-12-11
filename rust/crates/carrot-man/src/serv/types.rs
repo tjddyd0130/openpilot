@@ -18,10 +18,24 @@ pub struct CarState {
     pub vehicle_navi_speed: f64,
     pub vehicle_navi_section_active: bool,
     pub vehicle_navi_available: bool,
+    pub vehicle_navi_curve_distance: f64,
+    pub vehicle_navi_curve_speed: f64,
+    pub vehicle_navi_curve_curvature: f64,
+    pub vehicle_navi_curve_route_active: bool,
+    pub vehicle_navi_curve_route_state: u8,
+    pub vehicle_navi_curve_target_speed: f64,
+    pub vehicle_navi_curve_is_ramp: bool,
+    pub vehicle_navi_curve_road_allowed: bool,
+    pub vehicle_navi_junction_type: u8,
+    pub vehicle_navi_junction_side: u8,
+    pub vehicle_navi_junction_distance: f64,
+    pub vehicle_navi_junction_lane: u8,
+    pub vehicle_navi_frw_info: u8,
     pub gas_pressed: bool,
     pub brake_pressed: bool,
     pub steering_pressed: bool,
     pub steering_torque: f64,
+    pub steering_angle_deg: f64,
     pub can_valid: bool,
     pub can_timeout: bool,
 }
@@ -107,6 +121,15 @@ pub struct NavigationState {
     pub turn_info: i64,
     pub next_turn_info: i64,
     pub x_turn_distance: f64,
+    /// Node-link lanes (here, 30 m before the turn; 0 = unknown), AtcLaneCount.
+    pub atc_lanes: Option<(u8, u8)>,
+    /// The node-link's next ramp -> main-line point, set on the ticks that look it up (AtcMerge).
+    #[serde(skip)]
+    pub merge_ahead: Option<super::merge::MergeAhead>,
+    /// TMAP lane guidance while fresh (see LaneGuide).
+    pub lane_guide: Option<LaneGuide>,
+    /// Lane changes the current turn needs by TMAP, when known (logged).
+    pub atc_lane_changes: Option<u8>,
     pub x_next_turn_distance: f64,
     pub main_text: String,
     pub next_main_text: String,
@@ -152,6 +175,10 @@ impl Default for NavigationState {
             turn_info: -1,
             next_turn_info: -1,
             x_turn_distance: 0.,
+            atc_lanes: None,
+            merge_ahead: None,
+            lane_guide: None,
+            atc_lane_changes: None,
             x_next_turn_distance: 0.,
             main_text: String::new(),
             next_main_text: String::new(),
@@ -214,7 +241,9 @@ pub struct SpeedState {
     pub max_left_seconds: i64,
     pub carrot_left_seconds: i64,
     pub sdi_inform: bool,
-    pub atc_paused: bool,
+    pub fork_cancel: super::fork_cancel::ForkCancel,
+    /// Monotonic time of the current tick (s), for the fork cancel.
+    pub tick_now: f64,
     pub atc_activate_count: i64,
 }
 impl Default for SpeedState {
@@ -237,7 +266,8 @@ impl Default for SpeedState {
             max_left_seconds: 100,
             carrot_left_seconds: 100,
             sdi_inform: false,
-            atc_paused: false,
+            fork_cancel: Default::default(),
+            tick_now: 0.,
             atc_activate_count: 0,
         }
     }
@@ -285,4 +315,55 @@ pub struct InstructionInput {
     pub primary_text: String,
     pub kind: String,
     pub modifier: String,
+}
+
+/// TMAP lane guidance (carrotNavi.laneCurrent) for ATC.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
+pub struct LaneGuide {
+    pub count: i64,
+    pub current: i64,
+    /// Lanes (1-based) that keep to the route.
+    pub on_route: Vec<i64>,
+    /// Metres to the guided point.
+    pub distance: f64,
+}
+
+impl LaneGuide {
+    /// Usable guidance from a lane record: visible, the car's lane known, a
+    /// route lane marked.
+    pub fn from_tmap(
+        visible: bool,
+        count: i64,
+        current: i64,
+        distance_m: i64,
+        available: &[i64],
+    ) -> Option<Self> {
+        let on_route: Vec<i64> = (1..)
+            .zip(available)
+            .filter(|(_, flag)| **flag != 0)
+            .map(|(lane, _)| lane)
+            .collect();
+        (visible && count >= 2 && (1..=count).contains(&current) && !on_route.is_empty()).then_some(
+            Self {
+                count,
+                current,
+                on_route,
+                distance: distance_m as f64,
+            },
+        )
+    }
+
+    /// Lane changes from the car's lane to the nearest route lane when the
+    /// guided point is the turn `distance` m ahead (within 80 m).
+    pub fn changes_for(&self, distance: f64) -> Option<u8> {
+        if !distance.is_finite() || (self.distance - distance).abs() > 80. {
+            return None;
+        }
+        let k = self
+            .on_route
+            .iter()
+            .map(|lane| (lane - self.current).abs())
+            .min()?;
+        u8::try_from(k).ok()
+    }
 }

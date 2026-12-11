@@ -34,7 +34,11 @@ pub struct Controller {
     pub cluster: super::canfd_cluster::ClusterState,
     /// CcncClusterDisplay / CcncTrafficBackground, read every second.
     pub ccnc_keys: (bool, bool),
+    /// CcncFrontRadarSide, read every second.
+    pub front_radar_side: u8,
     pub stopping: Option<CanfdStopping>,
+    /// Frame of the last standstill; None until one is seen (no departure boost right after start-up).
+    pub standstill_frame: Option<u32>,
     pub accel_last: f64,
     pub value_last: f64,
     pub lkas_active: bool,
@@ -66,11 +70,13 @@ impl Controller {
             blink_hold: super::blink_hold::BlinkHold::default(),
             cluster: super::canfd_cluster::ClusterState::default(),
             ccnc_keys: (false, false),
+            front_radar_side: 0,
             stopping: if state.config.flags & f::CANFD != 0 && state.config.longitudinal {
                 Some(CanfdStopping::default())
             } else {
                 None
             },
+            standstill_frame: None,
             accel_last: 0.,
             value_last: 0.,
             lkas_active: false,
@@ -97,6 +103,22 @@ impl Controller {
             brake: cs.get_brake_pressed(),
             gas: cs.get_gas_pressed(),
         })?;
+        if cs.get_standstill() {
+            self.standstill_frame = Some(self.frame);
+        }
+        if state.config.flags & f::CANFD != 0
+            && self.settings.stop_go_assist >= 2
+            && self.settings.stop_go_start_strength > 0
+            && command.accel > 0.
+            && f64::from(cs.get_v_ego()) < 3.
+            && self
+                .standstill_frame
+                .is_some_and(|frame| f64::from(self.frame.saturating_sub(frame)) * 0.01 < 3.)
+        {
+            let depart_jerk =
+                1.0 + 0.4 * f64::from(self.settings.stop_go_start_strength.clamp(1, 10));
+            self.jerk.jerk_u = self.jerk.jerk_u.max(depart_jerk);
+        }
         self.jerk.check_cruise(CruiseInput {
             decel: super::settings_float::read(&state.settings, "CarrotCruiseDecel")?,
             atc_decel: super::settings_float::read(&state.settings, "CarrotCruiseAtcDecel")?,
@@ -140,10 +162,19 @@ impl Controller {
         }
         if self.frame.is_multiple_of(50) {
             self.settings.refresh(&state.settings)?;
+            if let Some(stopping) = &mut self.stopping {
+                stopping.unheld_brake = self.settings.stop_go_assist >= 1;
+            }
         }
         self.settings
             .lane_change(cc.get_hud_control()?.get_model_desire());
-        let model = Model::read(input.model, input.radar)?;
+        let mut model = Model::read(input.model, input.radar)?;
+        model.nav = input.subscribers.and_then(|subscribers| {
+            super::cluster_extras::NavLimit::read(
+                subscribers,
+                num_traits::ToPrimitive::to_f64(&input.now_ns).unwrap_or(0.) * 1e-9,
+            )
+        });
         let command = self.steering.update(
             (cc, state, &model, input.now_ns),
             &self.settings,

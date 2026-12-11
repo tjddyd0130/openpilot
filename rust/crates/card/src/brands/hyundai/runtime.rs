@@ -26,6 +26,7 @@ pub struct Hyundai {
     pub spas: super::spas_signals::SpasSignals,
     spas_logged: (String, f64),
     pub kick: super::kick::Kick,
+    kick_logged: &'static str,
     /// `ClassicCgwBlinker` (classic CAN only, opt-in test switch).
     pub cgw: super::cgw_kick::CgwKick,
     cgw_logged: (&'static str, u8),
@@ -54,10 +55,12 @@ impl Hyundai {
             state.config.bus.ecan,
             &state.config.candidate,
         );
-        let kick = super::kick::Kick::new(
+        let mut kick = super::kick::Kick::new(
             state.config.kick && state.config.flags & f::CANFD != 0,
             state.config.bus,
         );
+        kick.no_lever = state.config.kick_no_lever;
+        kick.no_stock = state.config.kick_no_stock;
         let cgw = super::cgw_kick::CgwKick::new(
             state.config.classic_cgw && state.config.flags & f::CANFD == 0,
         );
@@ -67,6 +70,7 @@ impl Hyundai {
             spas,
             spas_logged: (String::new(), 0.),
             kick,
+            kick_logged: "idle",
             cgw,
             cgw_logged: ("idle", 0),
         })
@@ -149,6 +153,19 @@ impl Hyundai {
             }
             // The SPAS lease path owns APRK when it is on; an idle state
             // still gives the ECU back after the Kick was switched off.
+            if self.kick.test_status != self.kick_logged {
+                self.kick_logged = self.kick.test_status;
+                self.state.inputs.diagnostics.logs.push(crate::core::VehicleLog {
+                    level: crate::query::DiagnosticLevel::Info,
+                    message: format!(
+                        "hyundai_kick_test status={} direction={} output_ready={} no_lever={}",
+                        self.kick.test_status,
+                        self.kick.direction,
+                        self.kick.output_ready,
+                        self.kick.no_lever
+                    ),
+                });
+            }
             if self.state.config.flags & f::CANFD_SPAS_BLINKERS == 0 && self.kick.aprk_running() {
                 spas_sends.extend(self.kick.aprk_blinkers(
                     &mut self.controller.writer,

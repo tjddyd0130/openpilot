@@ -72,6 +72,7 @@ pub struct LongitudinalPlanner {
     pub coasting_percent: i32,
     coasting_param_time: f64,
     pub coasting_target: f64,
+    since_standstill: f64,
     signal_constraints: crate::signal::longitudinal::Constraints,
     tesla_stop: Option<crate::tesla_traffic_stop::TeslaTrafficStop>,
     pub tesla_decision: Option<crate::tesla_traffic_stop::Decision>,
@@ -120,6 +121,8 @@ impl LongitudinalPlanner {
             coasting_percent: 0,
             coasting_param_time: 1.,
             coasting_target: 0.,
+            // No standstill seen yet: StopGo departure assist needs a real stop first.
+            since_standstill: f64::INFINITY,
             signal_constraints: crate::signal::longitudinal::Constraints::default(),
         })
     }

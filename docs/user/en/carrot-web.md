@@ -262,6 +262,15 @@ until the next boot selects the default and delivery switches the installed acti
 Jetson cleanup waits for an offroad connection and preserves an ONNX used by any available
 model. Only the selected model is loaded into GPU memory.
 
+A USB-connected Jetson Orin has its own **Jetson Orin USB · reconnect after parking** choice in the same
+window: Existing connection, N16 Nav, or N16 KR v8 (trial). Choose while parked and plug the USB cable in
+again to apply it. While driving, if the Jetson holds a different model, the comma does not connect and drives
+on the internal model. N16 KR v8 needs its engine already prepared in the Jetson cache and the v8 host runtime;
+the comma does not download or send it. "Sent to Jetlink host" shows the choice; the connection card below
+shows the model the Jetson actually loaded (checked by hash). Before the reconnect the choice reads
+"waiting for reconnect". On the comma four driving screen, three lines beside the clock show the connected
+model (green), the frame latency (green up to 50 ms, red above) and the comma CPU temperature and usage.
+
 ### Navigation map and destination search (`/navigation`)
 
 Open it with **Nav Map / 지도 검색** on the main page. With a Mapbox Public key saved under Settings → Network,
@@ -277,3 +286,11 @@ the car stands in P.
 The left panel shows the black-and-white route map the navigation model receives. It is rendered only while
 this page is open, Cluster HUD mode is `7`, or a navigation model or eGPU uses it. Without a destination, a
 position or guidance, the page shows why.
+
+`MapCarHeading` (default `1`) heads this map along the car's own heading; the position stays on the route as in
+the original. The original (`0`) heads the map along the route 50 m behind and ahead, so the map turns toward a
+turn up to 50 m before the car does and stops matching the road in the camera. On logged drives the car
+heading cut N16's (without desire) position error 4 s into a turn from 3.61 m to 3.27 m. Below about 11 km/h or
+without a GPS heading the original pose is used. A first version also placed the map at the car's GPS fix;
+where the route ran 4-20 m beside the car, as over an overpass, the route line appeared off to the side and the
+model tried to move lanes toward it (Seoul round-trip log).

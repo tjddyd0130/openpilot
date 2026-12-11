@@ -1,5 +1,15 @@
 use serde::{Deserialize, Serialize};
 
+const fn default_true() -> bool {
+    true
+}
+const fn default_one() -> f64 {
+    1.0
+}
+const fn default_three() -> f64 {
+    3.0
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Settings {
     pub bump_speed: f64,
@@ -10,6 +20,18 @@ pub struct Settings {
     pub control_mode: i64,
     pub vehicle_can_control: i64,
     pub school_control: bool,
+    #[serde(default)]
+    pub vehicle_curve_control: bool,
+    #[serde(default = "default_true")]
+    pub vehicle_curve_mpp_control: bool,
+    #[serde(default = "default_true")]
+    pub vehicle_ramp_curve_control: bool,
+    #[serde(default = "default_one")]
+    pub vehicle_curve_speed_factor: f64,
+    #[serde(default = "default_three")]
+    pub vehicle_curve_control_end: f64,
+    #[serde(default)]
+    pub vehicle_junction_assist: bool,
     pub camera_control_mode: i64,
     pub safety_factor: f64,
     pub deceleration: f64,
@@ -20,7 +42,22 @@ pub struct Settings {
     pub auto_turn_map_change: i64,
     pub auto_turn_control: i64,
     pub auto_turn_end: f64,
+    /// AtcLaneCount (default on): start ATC lane changes earlier on wide roads.
+    #[serde(default)]
+    pub atc_lane_count: bool,
+    /// AtcTurnPointShift (default on): where the car turns, not TMAP's point
+    /// (left turns start before it, right turns after it); see turn.rs.
+    #[serde(default)]
+    pub atc_turn_point_shift: bool,
+    /// AtcMerge (default on): one ATC lane change from an on-ramp into the
+    /// main line where the node-link's ramp meets it; see merge.rs.
+    #[serde(default)]
+    pub atc_merge: bool,
     pub curve_lower_limit: f64,
+    /// AutoCurveSpeedTurnLowerLimit (km/h, 0 = off): the vision and route
+    /// curve floor near an intersection turn, in place of curve_lower_limit.
+    #[serde(default)]
+    pub turn_lower_limit: f64,
     pub is_metric: bool,
     pub road_limit_offset: f64,
     pub curve_factor: f64,
@@ -76,6 +113,25 @@ impl Settings {
             control_mode: integer("AutoNaviSpeedCtrlMode")?,
             vehicle_can_control: integer("VehicleNaviCanControl")?.clamp(0, 3),
             school_control: params.get_bool("VehicleNaviSchoolZoneControl")?,
+            vehicle_curve_control: params.get_bool("VehicleNaviCurveControl")?,
+            vehicle_curve_mpp_control: params
+                .get("VehicleNaviCurveMppControl")?
+                .is_none_or(|v| v.is_empty() || v.as_slice() != b"0"),
+            vehicle_ramp_curve_control: params
+                .get("VehicleNaviRampCurveControl")?
+                .is_none_or(|v| v.is_empty() || v.as_slice() != b"0"),
+            vehicle_curve_speed_factor: {
+                let raw = integer("VehicleNaviCurveSpeedFactor")?;
+                let factor = if raw <= 0 { 100 } else { raw };
+                (factor as f64 * 0.01).clamp(0.5, 2.0)
+            },
+            vehicle_curve_control_end: {
+                match params.get("VehicleNaviCurveCtrlEnd")? {
+                    Some(v) if !v.is_empty() => value("VehicleNaviCurveCtrlEnd")?.max(0.),
+                    _ => 3.0,
+                }
+            },
+            vehicle_junction_assist: params.get_bool("VehicleNaviJunctionAssist")?,
             camera_control_mode: integer("VehicleSpeedCameraControlMode")?.clamp(0, 3),
             safety_factor: value("AutoNaviSpeedSafetyFactor")? * 0.01,
             deceleration: value("AutoNaviSpeedDecelRate")? * 0.01,
@@ -86,8 +142,19 @@ impl Settings {
             auto_turn_map_change: integer("AutoTurnMapChange")?,
             auto_turn_control: integer("AutoTurnControl")?,
             auto_turn_end: value("AutoTurnControlTurnEnd")?,
+            atc_lane_count: params.get("AtcLaneCount")?.is_none() || integer("AtcLaneCount")? == 1,
+            atc_turn_point_shift: params.get("AtcTurnPointShift")?.is_none()
+                || integer("AtcTurnPointShift")? == 1,
+            atc_merge: params.get("AtcMerge")?.is_none() || integer("AtcMerge")? == 1,
             curve_lower_limit: num_traits::ToPrimitive::to_f64(&curve_lower)
                 .ok_or(crate::Error::Contract("curve lower limit conversion"))?,
+            // Unset or unreadable means off: the ordinary floor everywhere.
+            turn_lower_limit: params
+                .get("AutoCurveSpeedTurnLowerLimit")?
+                .and_then(|v| std::str::from_utf8(&v).ok()?.trim().parse::<f64>().ok())
+                .filter(|v| v.is_finite())
+                .unwrap_or(0.)
+                .clamp(0., 200.),
             is_metric: params.get_bool("IsMetric")?,
             road_limit_offset: value("AutoRoadSpeedLimitOffset")?,
             curve_factor: value("AutoCurveSpeedFactor")? * 0.01,

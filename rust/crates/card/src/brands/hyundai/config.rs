@@ -16,6 +16,10 @@ pub struct CarConfig {
     pub bus: CanBus,
     /// `HyundaiSafetyFlags.CANFD_BLINKER_KICK` on a non-passive car.
     pub kick: bool,
+    /// The Kick runs without a lever message (`ext::KICK_NO_LEVER`).
+    pub kick_no_lever: bool,
+    /// The Kick runs on a car with no stock SPAS sender (`ext::KICK_NO_STOCK`).
+    pub kick_no_stock: bool,
     /// `HyundaiSafetyFlags.CLASSIC_CGW_BLINKER` on a non-passive classic-CAN car.
     pub classic_cgw: bool,
 }
@@ -46,6 +50,8 @@ impl CarConfig {
                     .get_safety_configs()?
                     .iter()
                     .any(|config| config.get_safety_param() & f::safety::CANFD_BLINKER_KICK != 0),
+            kick_no_lever: cp.get_ext_flags() & f::ext::KICK_NO_LEVER != 0,
+            kick_no_stock: cp.get_ext_flags() & f::ext::KICK_NO_STOCK != 0,
             classic_cgw: !cp.get_passive()
                 && flags & f::CANFD == 0
                 && cp.get_safety_configs()?.iter().any(|config| {

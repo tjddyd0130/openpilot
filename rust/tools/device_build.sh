@@ -234,6 +234,23 @@ for directory in "${link_dirs[@]}"; do
 done
 export RUSTFLAGS
 
+# A power cut while a compile writes its library leaves a zero-length file that
+# cargo still trusts, and every later build fails on it ("memory map must have
+# a non-zero length", libopenpilot_cluster, 2026-11-29); a zero-length binary
+# (journald-rs) was installed as is and the manager exited on it. Drop every
+# such library or binary with its fingerprint so only those units rebuild.
+deps=$store/target/aarch64-unknown-linux-gnu/release/deps
+if [[ -d $deps ]]; then
+  while IFS= read -r -d '' broken; do
+    unit=$(basename "$broken"); unit=${unit#lib}; unit=${unit%.*}
+    hash=${unit##*-}
+    [[ -n $hash && $hash != "$unit" ]] || continue
+    rm -f "$deps"/*-"$hash".* "$deps"/*-"$hash"
+    rm -rf "$store"/target/aarch64-unknown-linux-gnu/release/.fingerprint/*-"$hash"
+    status "Removed a broken build output: ${unit%-*}"
+  done < <(find "$deps" -maxdepth 1 -type f -size 0 ! -name '*.d' -print0)
+fi
+
 mapfile -t arguments < <(python3 -I -c '
 import json
 args = json.load(open("rust/ci/runtime/build-args.json"))
@@ -297,6 +314,17 @@ for binary in "${binaries[@]}"; do
 done
 install -m 755 rust/tools/device_stage_update.sh rust/bin/openpilot-runtime-install ||
   fail 'Could not install the update helper'
+# card and radarcan read DBCs from the installed companion, which no update
+# refreshed: a DBC change in the checkout never reached them (Tucson 12-08,
+# card looped on NEW_MSG_4B7). Copy the checkout's DBC files over it.
+if [[ -d rust/bin/radarcan-dbc ]]; then
+  for dbc in opendbc_repo/opendbc/dbc/*.dbc; do
+    name=${dbc##*/}
+    cp "$dbc" "rust/bin/radarcan-dbc/.$name.tmp" &&
+      mv "rust/bin/radarcan-dbc/.$name.tmp" "rust/bin/radarcan-dbc/$name" ||
+      fail "Could not install $name"
+  done
+fi
 
 # A previous packaged runtime is no longer referenced by anything after this point.
 rm -rf rust/.runtime-packages rust/.runtime-active rust/.runtime-bootstrap \
