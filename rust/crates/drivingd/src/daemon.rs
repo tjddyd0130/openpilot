@@ -263,6 +263,7 @@ pub fn run(
             is_rhd: sources.monitoring.get_is_r_h_d(),
             lateral_time: lateral,
             longitudinal_time: longitudinal,
+            speed: f64::from(sources.car.get_v_ego()),
         };
         runtime.update_inputs(model_controls);
         let start = Instant::now();
