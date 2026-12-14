@@ -191,9 +191,10 @@ class CarController(CarControllerBase):
     self.angle_limit_counter = 0
     self.lkas_noact_frames = 0
     self.mdps_noact_frames = 0
-    # KIA_EV_SK3 fixes were measured on an openpilot-longitudinal (wiring mod) car only;
-    # a stock-SCC SK3 keeps the generic behaviour.
-    self.sk3_long = CP.carFingerprint == CAR.KIA_EV_SK3 and CP.openpilotLongitudinalControl
+    # KIA_EV_SK3 fixes were measured on an openpilot-longitudinal wiring-mod car only.
+    # A stock-SCC SK3, and a camera-SCC ("free long") SK3, keep the generic behaviour.
+    self.sk3_long = CP.carFingerprint == CAR.KIA_EV_SK3 and CP.openpilotLongitudinalControl and \
+                    not CP.flags & HyundaiFlags.CAMERA_SCC
 
     self.accel_last = 0
     self.accel_value_last = 0.0

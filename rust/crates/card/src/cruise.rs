@@ -28,6 +28,8 @@ pub struct CruiseCarrot {
     brand: String,
     fingerprint: String,
     openpilot_longitudinal: bool,
+    /// Hyundai camera-SCC ("free long"): SK3 wiring-mod fixes stay off.
+    hyundai_camera_scc: bool,
     commands: CommandReader,
     assistant_speed: assistant_speed::AssistantSpeed,
     assistant_speed_valid: bool,
@@ -55,6 +57,8 @@ impl CruiseCarrot {
             brand: cp.get_brand()?.to_str()?.to_owned(),
             fingerprint: cp.get_car_fingerprint()?.to_str()?.to_owned(),
             openpilot_longitudinal: cp.get_openpilot_longitudinal_control(),
+            hyundai_camera_scc: cp.get_brand()?.to_str()? == "hyundai"
+                && cp.get_flags() & crate::brands::hyundai::flags::CAMERA_SCC != 0,
             commands: CommandReader::new(root, "cruise", started),
             assistant_speed: assistant_speed::AssistantSpeed::new(started),
             assistant_speed_valid: false,
@@ -261,6 +265,7 @@ impl CruiseCarrot {
             if self.s.cruise_state_available_last
                 && self.fingerprint == "KIA_EV_SK3"
                 && self.openpilot_longitudinal
+                && !self.hyundai_camera_scc
             {
                 self.s._lat_enabled = false;
                 self.add_log("Lateral disabled (main cruise off)");

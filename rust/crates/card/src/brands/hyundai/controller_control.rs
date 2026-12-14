@@ -85,9 +85,11 @@ impl Steering {
         // request cut above 85 degrees and has to latch again, so it cycled through
         // every sharp turn; the >90 degree EPS fault the cut prevents was never seen on
         // this car. Keep the request steady.
-        // Measured on an openpilot-longitudinal (wiring mod) car only: a stock-SCC SK3
-        // keeps the generic behaviour.
-        let sk3 = state.config.candidate == "KIA_EV_SK3" && state.config.longitudinal;
+        // Measured on an openpilot-longitudinal wiring-mod car only: a stock-SCC SK3, and
+        // a camera-SCC ("free long") SK3, keep the generic behaviour.
+        let sk3 = state.config.candidate == "KIA_EV_SK3"
+            && state.config.longitudinal
+            && state.config.flags & f::CAMERA_SCC == 0;
         let request = if state.config.flags & f::ANGLE_CONTROL != 0 || sk3 {
             lat
         } else {
