@@ -190,6 +190,11 @@ impl Monitor {
                             false,
                             now,
                         )?;
+                        inputs.capture(
+                            (Channel::Pt, "NEW_MSG_4B8", "navi_profile_4b8"),
+                            false,
+                            now,
+                        )?;
                     }
                 }
                 inputs.capture(
@@ -233,6 +238,17 @@ impl Monitor {
                     false,
                     now,
                 )?;
+                // carrot 51058773: optional front-corner BSD, brake lamp and IMU.
+                let front = ("BLINDSPOTS_FRONT_CORNER_1", "blindspots_front_corner_1");
+                if !inputs.capture((Channel::Pt, front.0, front.1), true, now)? {
+                    inputs.capture((Channel::Cam, front.0, front.1), true, now)?;
+                }
+                inputs.capture(
+                    (Channel::Pt, "BRAKE_LIGHT_412", "brake_light_412"),
+                    true,
+                    now,
+                )?;
+                inputs.capture((Channel::Pt, "IMU_01_10MS", "imu_01_10ms"), true, now)?;
             }
             126 => {
                 inputs.capture(
