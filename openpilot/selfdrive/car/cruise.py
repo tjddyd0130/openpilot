@@ -11,7 +11,6 @@ from openpilot.selfdrive.carrot.assistant_speed import AssistantSpeed
 from openpilot.selfdrive.car.toyota_pcm_speed import ToyotaPcmSetSpeedSync
 
 from opendbc.car import structs
-from opendbc.car.hyundai.values import HyundaiFlags
 GearShifter = structs.CarState.GearShifter
 
 
@@ -429,9 +428,9 @@ class VCruiseCarrot:
     else:
       self.v_cruise_kph = np.clip(v_cruise_kph, self._cruise_speed_min, self._cruise_speed_max) #max(20, self.v_ego_kph_set) #V_CRUISE_UNSET
       self.v_cruise_cluster_kph = self.v_cruise_kph #V_CRUISE_UNSET
-      # KIA_EV_SK3 전용(배선 개조 롱컨만, 카메라 SCC 제외): 크루즈 메인 ON->OFF 전환 순간 상시조향도 함께 종료
+      # KIA_EV_SK3 전용: 크루즈 메인 ON->OFF 전환 순간 상시조향도 함께 종료
       if (self.cruise_state_available_last and self.CP.carFingerprint == "KIA_EV_SK3"
-          and self.CP.openpilotLongitudinalControl and not self.CP.flags & HyundaiFlags.CAMERA_SCC):
+          and self.CP.openpilotLongitudinalControl):
         self._lat_enabled = False
         self._add_log("Lateral disabled (main cruise off)")
 
