@@ -28,6 +28,14 @@ pub struct RouteUpdate {
     pub onroad: bool,
 }
 
+/// Borrow the selected polyline until a route publication is actually needed.
+pub(crate) struct RouteRef<'a> {
+    pub session_id: &'a str,
+    pub sequence: i64,
+    pub points: &'a [Point],
+    pub onroad: bool,
+}
+
 #[derive(Debug, Deserialize)]
 pub struct RouteInput {
     pub onroad: bool,
@@ -70,7 +78,21 @@ impl RouteState {
         update: Option<RouteUpdate>,
         force: bool,
     ) -> Result<Option<Vec<Coordinate>>, Error> {
-        let points = match update {
+        let borrowed = update.as_ref().map(|u| RouteRef {
+            session_id: &u.session_id,
+            sequence: u.sequence,
+            points: if u.present { &u.polyline } else { &[] },
+            onroad: u.onroad,
+        });
+        self.update_borrowed(borrowed, force)
+    }
+
+    pub(crate) fn update_borrowed(
+        &mut self,
+        update: Option<RouteRef<'_>>,
+        force: bool,
+    ) -> Result<Option<Vec<Coordinate>>, Error> {
+        let points: &[Point] = match update {
             None => {
                 if self.session_id.is_empty() {
                     return Ok(None);
@@ -84,23 +106,20 @@ impl RouteState {
                 if !self.owned {
                     return Ok(None);
                 }
-                Vec::new()
+                &[]
             }
             Some(update) => {
-                let new_session = update.session_id != self.session_id;
+                let new_session = update.session_id != self.session_id.as_str();
                 if !force && !new_session && update.sequence == self.sequence {
-                    let available = update.present && !update.polyline.is_empty();
+                    let available = !update.points.is_empty();
                     if !available || self.active || !update.onroad {
                         return Ok(None);
                     }
                 }
-                self.session_id = update.session_id;
+                self.session_id.clear();
+                self.session_id.push_str(update.session_id);
                 self.sequence = update.sequence;
-                let points = if update.present {
-                    update.polyline
-                } else {
-                    Vec::new()
-                };
+                let points = update.points;
                 if points.is_empty() && force {
                     self.owned = false;
                     return Ok(None);
@@ -206,6 +225,13 @@ pub(crate) fn curve_speed(path: &[Point], v_ego: f64, deceleration: f64) -> f64 
     const SIGMA_MAX: f64 = 60.;
     const SPACING_SHARE: f64 = 0.25;
     const SPREAD_MAX_TURN: f64 = 40.;
+    // Right-hand traffic: a left junction turn crosses the opposing lanes, so
+    // the same 90 deg route vertex is driven wider than a right turn. With 6 m
+    // every left turn was capped at 13.4 km/h (route 00000d1d segment 4: 12
+    // km/h at 0.7 m/s2 in a 15 m radius). Over 110 left turns in NAS drives to
+    // 2026-12-14, with the vision cap, 8 m asks 1.4 m/s2 (p90 2.5), drivers
+    // 1.3 (p90 2.6); 10 m passed 3 m/s2 in 11 of them. Right turns keep SIGMA.
+    const LEFT_JUNCTION_SIGMA: f64 = 8.;
     const LATERAL: f64 = 1.8;
     // The planner only brakes once this cap falls below the speed, so it trails
     // the ramp: at 00000cf5 segment 190 the car reached the right turn at
@@ -264,12 +290,13 @@ pub(crate) fn curve_speed(path: &[Point], v_ego: f64, deceleration: f64) -> f64 
     // sigma. Each vertex now smooths over SPACING_SHARE of its shorter
     // segment (6..60 m); the car's projection and the 300 m cut end are not
     // real vertices, so their truncated segments are not counted. A vertex
-    // turning more than SPREAD_MAX_TURN is a junction turn and keeps 6 m.
+    // turning more than SPREAD_MAX_TURN is a junction turn and keeps its fixed
+    // sigma.
     let n = path.len();
-    let scale: Vec<f64> = (0..n)
+    let sigmas: Vec<f64> = (0..n)
         .map(|v| {
             if v == 0 || v + 1 >= n {
-                return f64::INFINITY;
+                return SIGMA_MAX;
             }
             let prev = along[v] - along[v - 1];
             let next = along[v + 1] - along[v];
@@ -280,22 +307,26 @@ pub(crate) fn curve_speed(path: &[Point], v_ego: f64, deceleration: f64) -> f64 
                 .sin()
                 .atan2((heading_out - heading_in).cos());
             if turn.abs() > SPREAD_MAX_TURN.to_radians() {
-                return 0.;
+                // y points right, so a left turn is negative.
+                return if turn < 0. {
+                    LEFT_JUNCTION_SIGMA
+                } else {
+                    SIGMA
+                };
             }
-            match (v == 1, v + 2 == n) {
+            let spacing = match (v == 1, v + 2 == n) {
                 (true, true) => prev.max(next),
                 (true, false) => next,
                 (false, true) => prev,
                 (false, false) => prev.min(next),
-            }
+            };
+            (SPACING_SHARE * spacing).clamp(SIGMA, SIGMA_MAX)
         })
         .collect();
     let sigma_at = |s: f64| -> f64 {
         let nearest = (1..n.saturating_sub(1))
             .min_by(|a, b| (along[*a] - s).abs().total_cmp(&(along[*b] - s).abs()));
-        nearest.map_or(SIGMA, |v| {
-            (SPACING_SHARE * scale[v]).clamp(SIGMA, SIGMA_MAX)
-        })
+        nearest.map_or(SIGMA, |v| sigmas[v])
     };
     let last = heading.len() as isize - 1;
     let smooth: Vec<f64> = (0..heading.len() as isize)
@@ -359,6 +390,15 @@ mod curve_speed_tests {
     }
 
     #[test]
+    fn a_left_junction_turn_is_driven_wider_than_a_right_one() {
+        // y points right. At the corner itself: before the MapTurnSpeedFactor.
+        let left = curve_speed(&[(0., 0.), (6., 0.), (6., -200.)], 0., 1.);
+        let right = curve_speed(&[(0., 0.), (6., 0.), (6., 200.)], 0., 1.);
+        assert!((17.5..19.5).contains(&left), "left {left:.1} km/h");
+        assert!((15.5..17.5).contains(&right), "right {right:.1} km/h");
+    }
+
+    #[test]
     fn a_sparse_route_vertex_is_a_gentle_curve_not_a_kink() {
         // 00000cf5 segment 8: vertices 487, 131 and 286 m apart turning 27.6
         // and 25.4 deg (a ramp driven at a 365 m radius); the car 100 m before
@@ -405,5 +445,34 @@ mod curve_speed_tests {
     fn too_little_route_sets_no_limit() {
         assert!(curve_speed(&[(0., 0.), (3., 0.)], 10., 1.2) >= 299.);
         assert!(curve_speed(&[], 10., 1.2) >= 299.);
+    }
+}
+
+#[cfg(test)]
+mod route_update_tests {
+    use super::{Error, RouteRef, RouteState};
+
+    #[test]
+    fn unchanged_route_is_skipped_until_requested_again_or_cleared() -> Result<(), Error> {
+        let mut state = RouteState::default();
+        let points = [(37., 127.), (37.001, 127.001)];
+        let update = || {
+            Some(RouteRef {
+                session_id: "nav",
+                sequence: 1,
+                points: &points,
+                onroad: true,
+            })
+        };
+        assert!(state.update_borrowed(update(), false)?.is_some());
+        assert_eq!(state.points, [(127., 37.), (127.001, 37.001)]);
+        assert!(state.update_borrowed(update(), false)?.is_none());
+        assert!(state.update_borrowed(update(), true)?.is_some());
+        state.active = false;
+        assert!(state.update_borrowed(update(), false)?.is_some());
+        let cleared = state.update_borrowed(None, false)?.expect("clear route");
+        assert!(cleared.is_empty() && !state.active && !state.owned);
+        assert!(state.update_borrowed(None, false)?.is_none());
+        Ok(())
     }
 }
