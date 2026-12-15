@@ -511,7 +511,6 @@ pub(super) mod tests {
             brand: "hyundai".into(),
             fingerprint: String::new(),
             openpilot_longitudinal: true,
-            hyundai_camera_scc: false,
             commands: CommandReader::new(&root, "cruise", 0.),
             assistant_speed: AssistantSpeed::new(0.),
             assistant_speed_valid: false,
