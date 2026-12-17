@@ -313,7 +313,7 @@ VW MEB(ID.4 포함)에도 수동 조향비와 학습 비율이 적용됩니다. 
 | CANFD·HDA | `CanfdHDA2`, `HyundaiCanfdClusterDirectTx`, `CanfdDebug`, `HDPuse`, `CcncClusterDisplay`, `CcncTrafficBackground`, `CanfdBvmView`, `CanfdBvmAltTime`, `CanfdBvmReverse` | HDA2 차량, 계기판 직접 송신, 차로변경 깜빡이 자동, CAN FD 디버그·HDP 기능과 CCNC 계기판 표시 옵션, 계기판 사각지대 카메라 표시 |
 | 레이더 | `EnableRadarTracks`, `RadarTrackFlip`, `EnableCornerRadar`, `CarrotRadarMode`, `CarrotRadarCutInSensitivity` | SCC·전방 레이더(지원되는 Bosch passive 수신 포함), 전방 트랙 좌우 보정, 코너 레이더와 당근레이더 처리·컷인 감도 |
 | 운전자 모니터링 | `DriverMonitoringEnabled`(검색 전용), `DriverMonitoringMode`, `CarrotVisionEnabled`, `MuteDoor`, `MuteSeatbelt` | 운전자 모니터링과 일부 차량 경고음 처리 |
-| 차량 보조 | `MaxAngleFrames`, `Sk3Over90Mode`, `SpeedFromPCM` | 최대 조향각 관련 프레임, 쏘울 EV(SK3) 배선 개조 차량의 90도 초과 조향 유지 시험(0: 끔, 1: 토크 유지 1프레임 요청 끊기, 2: 토크 0으로 2프레임 끊기), 순정 SCC 속도 제어 방식 |
+| 차량 보조 | `MaxAngleFrames`, `Sk3Over90Mode`, `SpeedFromPCM` | 최대 조향각 관련 프레임, 쏘울 EV(SK3) 배선 개조 차량의 90도 초과 조향 유지 시험(0: 끔, 1: 토크 유지 1프레임 요청 끊기(실패 시 2로 전환), 2: 토크 0으로 2프레임 끊기. 요청이 켜진 시점부터 0.86초에 끊음), 순정 SCC 속도 제어 방식 |
 | 기기 하드웨어 | `CommaPedalEnabled`, `HardwareC3xLite` | ACC 미장착 차량의 Comma Pedal 허용 설정, C3X Lite 하드웨어 구성 |
 
 `CanfdBvmView`(계기판 사각지대 카메라)는 CAN-FD 차량에서 0x400(SVM_STATUS)을 순정과 같은 5Hz로 보내 계기판에 후측방 카메라를 띄웁니다. `0` 끔(기본, 재부팅하면 `0`으로 돌아감), `1` 왼쪽, `2` 오른쪽, `3` 순정 표시값 7, `4` 좌우 번갈아(`CanfdBvmAltTime`, 0.1초 단위, 기본 1.0초, 최소 0.2초), `11~16`은 순정 값 1~6을 그대로 보냅니다(1~3 왼쪽, 4~6 오른쪽). `CanfdBvmReverse`는 후진(R)에서 `1` 왼쪽, `2` 오른쪽을 우선 표시합니다. 판다는 값 1~7만 통과시키고, ECAN이 bus 1인 HDA2 하네스에서는 보내지 않습니다. 순정 SVM이 같은 ID를 보내는 차량이 있으므로 이상 표시나 경고가 생기면 `0`으로 되돌리세요. 판다 안전 코드가 바뀌어 업데이트 후 판다 펌웨어가 갱신됩니다.

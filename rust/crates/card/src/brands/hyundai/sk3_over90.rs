@@ -8,21 +8,23 @@
 //! returns and only at near-zero torque, and the torque then climbs 3 a frame, so
 //! past 90 degrees the car gets a 0..250 sawtooth, about a quarter of full torque.
 //!
-//! Mode 0 keeps that. The modes cut the request once the overlay has been active
-//! past 90 degrees for `CUT_AT` frames, before the fault:
-//! - 1: one frame, torque held. If the overlay survives and the timer restarts, the
-//!   car keeps full torque through the turn. Untested; a 2-frame cut dropped the
-//!   overlay on this car. Two overlay drops after such cuts switch to mode 2.
+//! Mode 0 keeps that. The modes cut the request before the fault. The first test
+//! drive (2026-12-17 noon, 28 cuts) showed the MDPS timer runs from the request bit,
+//! not from the overlay: every missed fault came 0.96-0.98 s after the request came
+//! back, 0.59-0.97 s after the overlay latched, and no cut made within 0.96 s of
+//! the request was followed by a fault. So the frames counted are request frames
+//! past 90 degrees, and the cut waits only for the overlay to be active:
+//! - 1: one frame, torque held. On that drive all 4 held cuts dropped the overlay.
+//!   Two overlay drops after such cuts switch to mode 2.
 //! - 2: two frames at zero torque (the generic pattern, at the latch torque). Same
 //!   torque as mode 0 at best, without the fault and the lateral dropout.
 
 /// The MDPS timer tolerated dips to 89.5 degrees; counting from 89 only cuts earlier.
 pub const ANGLE: f64 = 89.;
-/// Overlay-active frames past `ANGLE` before the cut (fault seen from 93).
-const CUT_AT: u32 = 90;
+/// Request frames past `ANGLE` before a zero-torque cut (fault seen from 96).
+const CUT_AT: u32 = 86;
 /// Panda (min_valid_request_frames): a request cut with torque needs this many
-/// valid request frames before it. `CUT_AT` leaves exactly these between cuts,
-/// as the generic 89-frame cut does.
+/// valid request frames before it, so a held cut comes at this count instead.
 const PANDA_VALID_FRAMES: u32 = 89;
 /// Frames after a cut in which an overlay drop is blamed on the cut.
 const WATCH: u32 = 15;
@@ -83,16 +85,18 @@ impl Over90 {
             self.requested = 0;
             return Cut::Zero;
         }
-        self.over = if overlay && angle.abs() >= ANGLE {
+        self.over = if angle.abs() >= ANGLE {
             self.over.saturating_add(1)
         } else {
             0
         };
-        if self.over < CUT_AT {
+        let held = mode == 1 && self.held_drops < 2;
+        let cut_at = if held { PANDA_VALID_FRAMES + 1 } else { CUT_AT };
+        // Without the overlay the MDPS does not fault; cut as soon as it is active.
+        if self.over < cut_at || !overlay || (held && self.requested < PANDA_VALID_FRAMES) {
             self.requested = self.requested.saturating_add(1);
             return Cut::None;
         }
-        let held = mode == 1 && self.held_drops < 2 && self.requested >= PANDA_VALID_FRAMES;
         self.over = 0;
         self.requested = 0;
         self.cuts = self.cuts.saturating_add(1);
@@ -126,7 +130,7 @@ mod tests {
         assert!(run(&mut state, 1, 500, 88.9, true)
             .iter()
             .all(|cut| *cut == Cut::None));
-        // request on but the MDPS not applying it: its timer does not run
+        // request on but the MDPS not applying it: it does not fault
         assert!(run(&mut state, 1, 500, 200., false)
             .iter()
             .all(|cut| *cut == Cut::None));
@@ -154,19 +158,38 @@ mod tests {
     fn zero_cut_is_two_frames() {
         let mut state = Over90::default();
         let cuts = run(&mut state, 2, 200, 120., true);
-        assert_eq!(cuts[89], Cut::Zero);
-        assert_eq!(cuts[90], Cut::Zero);
-        assert_eq!(cuts[91], Cut::None);
+        assert_eq!(cuts[85], Cut::Zero);
+        assert_eq!(cuts[86], Cut::Zero);
+        assert_eq!(cuts[87], Cut::None);
+        // the next one 86 request frames after the request came back
+        assert_eq!(cuts[171], Cut::None);
+        assert_eq!(cuts[172], Cut::Zero);
         assert_eq!(cuts.iter().filter(|cut| **cut == Cut::Zero).count(), 4);
         assert!(!cuts.contains(&Cut::Held));
     }
 
     #[test]
+    fn the_count_runs_from_the_request_not_from_the_late_overlay() {
+        let mut state = Over90::default();
+        // the overlay latches 40 frames after the request: still cut at 86
+        assert!(!run(&mut state, 2, 40, 120., false).contains(&Cut::Zero));
+        let cuts = run(&mut state, 2, 50, 120., true);
+        assert_eq!(cuts[44], Cut::None);
+        assert_eq!(cuts[45], Cut::Zero);
+        // the overlay latches after the count is over: cut at once
+        let mut state = Over90::default();
+        run(&mut state, 2, 120, 120., false);
+        assert_eq!(state.update(2, true, 120., true), Cut::Zero);
+    }
+
+    #[test]
     fn two_overlay_drops_after_held_cuts_switch_to_zero_cuts() {
         let mut state = Over90::default();
-        for _ in 0..2 {
-            let cuts = run(&mut state, 1, 90, 120., true);
-            assert_eq!(cuts[89], Cut::Held);
+        // the 20 frames without the overlay below count: the request was on
+        for at in [89usize, 69] {
+            let cuts = run(&mut state, 1, at as u32 + 1, 120., true);
+            assert_eq!(cuts.iter().position(|cut| *cut != Cut::None), Some(at));
+            assert_eq!(cuts[at], Cut::Held);
             assert!(state.watching());
             // the overlay drops right after the cut and latches again later
             run(&mut state, 1, 20, 120., false);
@@ -174,8 +197,8 @@ mod tests {
         }
         assert_eq!(state.drops, 2);
         let cuts = run(&mut state, 1, 91, 120., true);
-        assert_eq!(cuts[89], Cut::Zero);
-        assert_eq!(cuts[90], Cut::Zero);
+        assert_eq!(cuts[65], Cut::Zero);
+        assert_eq!(cuts[66], Cut::Zero);
         // turning the setting off and on again allows held cuts again
         state.update(0, true, 120., true);
         assert_eq!(run(&mut state, 1, 90, 120., true)[89], Cut::Held);
