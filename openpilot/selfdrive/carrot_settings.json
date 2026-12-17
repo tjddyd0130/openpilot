@@ -556,6 +556,7 @@
           "zh": "车辆辅助",
           "params": [
             "MaxAngleFrames",
+            "Sk3Over90Mode",
             "SpeedFromPCM"
           ]
         },
@@ -3625,6 +3626,22 @@
       "min": 80,
       "max": 100,
       "default": 89,
+      "unit": 1
+    },
+    {
+      "group": "시작",
+      "name": "Sk3Over90Mode",
+      "title": "SK3 90도 초과 조향 유지 시험(0)",
+      "descr": "쏘울 EV(SK3) 배선 개조 롱컨 전용 시험 기능. 핸들이 90도를 넘으면 MDPS가 0.95초마다 조향을 끊는 것을, 그 직전에 요청을 잠깐 끊어 피해 봅니다. 0: 사용안함(기존과 동일), 1: 토크 유지한 채 1프레임 끊기(조향이 풀리면 자동으로 2번 방식), 2: 토크 0으로 2프레임 끊기",
+      "egroup": "START",
+      "etitle": "SK3 steering past 90 deg test(0)",
+      "edescr": "KIA Soul EV (SK3) with the wiring mod only, experimental. Cuts the steering request just before the MDPS's 0.95 s fault past 90 degrees. 0: off, 1: one frame with torque held (falls back to 2 if the overlay drops), 2: two frames at zero torque",
+      "cgroup": "启动设置",
+      "ctitle": "SK3 超过90度转向保持试验(0)",
+      "cdescr": "仅限改线的起亚 Soul EV (SK3)，试验功能。在方向盘超过90度、MDPS 每0.95秒切断转向之前短暂切断请求。0: 关闭, 1: 保持扭矩切断1帧(转向脱开则自动改用2), 2: 扭矩为0切断2帧",
+      "min": 0,
+      "max": 2,
+      "default": 0,
       "unit": 1
     },
     {

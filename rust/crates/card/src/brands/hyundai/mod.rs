@@ -47,6 +47,7 @@ pub mod pedal;
 mod runtime;
 pub mod settings_float;
 pub mod side_radar;
+pub mod sk3_over90;
 pub mod spas;
 pub mod spas_signals;
 pub mod stalks;

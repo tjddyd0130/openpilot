@@ -6,6 +6,8 @@ pub struct Settings {
     original: [f64; 2],
     delta: [f64; 4],
     pub max_angle_frames: i32,
+    /// KIA_EV_SK3: timed request cut above 90 degrees (sk3_over90), 0 off.
+    pub sk3_over90: i32,
     pub soft_hold_mode: u8,
     pub haptic: i32,
     pub spam: [i32; 3],
@@ -34,6 +36,7 @@ impl Settings {
             ],
             limits,
             max_angle_frames: 89,
+            sk3_over90: 0,
             soft_hold_mode: 2,
             haptic: 0,
             spam: [8, 30, 1],
@@ -53,6 +56,7 @@ impl Settings {
 
     pub fn refresh(&mut self, params: &Params) -> Result<(), Error> {
         self.max_angle_frames = setting_int(params, "MaxAngleFrames")?;
+        self.sk3_over90 = setting_int(params, "Sk3Over90Mode")?;
         let max = setting_int(params, "CustomSteerMax")?;
         if max > 0 {
             self.limits.max = f64::from(max);

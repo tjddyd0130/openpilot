@@ -33,6 +33,8 @@ pub struct Steering {
     mdps_noact_frames: u32,
     /// KIA_EV_SK3: the same while moving, for the cluster warning.
     lkas_noact_frames: u32,
+    /// KIA_EV_SK3: timed request cut above 90 degrees (`Sk3Over90Mode`).
+    over90: super::sk3_over90::Over90,
     pub authority: AngleAuthority,
     active_carrot: i16,
     haptic_end: i64,
@@ -108,11 +110,36 @@ impl Steering {
         } else {
             0
         };
-        let torque = if self.mdps_noact_frames >= 10 && state.config.flags & f::ANGLE_CONTROL == 0 {
+        // KIA_EV_SK3: cut the request before the MDPS's 0.95 s fault above 90 degrees
+        // (sk3_over90). After a cut a dropped overlay gets zero torque at once, the
+        // only torque it latches at.
+        let cut = self.over90.update(
+            if sk3 { settings.sk3_over90 } else { 0 },
+            lat,
+            f64::from(cs.get_steering_angle_deg()),
+            state.mdps_toi_active,
+        );
+        let noact_limit = if self.over90.watching() { 2 } else { 10 };
+        let torque = if (self.mdps_noact_frames >= noact_limit
+            && state.config.flags & f::ANGLE_CONTROL == 0)
+            || cut == super::sk3_over90::Cut::Zero
+        {
             0.
         } else {
             torque
         };
+        let request = request && cut == super::sk3_over90::Cut::None;
+        if cut != super::sk3_over90::Cut::None {
+            self.logs.push(crate::core::VehicleLog {
+                level: crate::query::DiagnosticLevel::Info,
+                message: format!(
+                    "SK3 over-90 request cut {cut:?} angle={:.1} torque={torque:.0} cuts={} overlay_drops={}",
+                    cs.get_steering_angle_deg(),
+                    self.over90.cuts,
+                    self.over90.drops
+                ),
+            });
+        }
         let angle = limits::angle_limit(AngleInput {
             desired: f64::from(actuators.get_steering_angle_deg()),
             previous: self.angle,
