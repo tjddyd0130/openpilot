@@ -10,6 +10,7 @@ from opendbc.car.hyundai import hyundaicanfd, hyundaican
 from opendbc.car.hyundai.carstate import CarState
 from opendbc.car.hyundai.stopping import CanfdStopping
 from opendbc.car.hyundai.steering_handover import SteeringHandover
+from opendbc.car.hyundai.sk3_over90 import Over90, CUT_NONE, CUT_ZERO
 from opendbc.car.carlog import carlog
 from opendbc.car.hyundai.hyundaicanfd import CanBus
 from opendbc.car.hyundai.values import HyundaiFlags, Buttons, CarControllerParams, CAR, CAN_GEARS, HyundaiExtFlags, HyundaiSafetyFlags
@@ -217,6 +218,9 @@ class CarController(CarControllerBase):
     # KIA_EV_SK3 fixes were measured on an openpilot-longitudinal (wiring mod) car only;
     # a stock-SCC SK3 keeps the generic behaviour.
     self.sk3_long = CP.carFingerprint == CAR.KIA_EV_SK3 and CP.openpilotLongitudinalControl
+    # KIA_EV_SK3: timed request cut above 90 degrees (Sk3Over90Mode, sk3_over90.py)
+    self.over90 = Over90()
+    self.sk3_over90_mode = 0
 
     self.accel_last = 0
     self.accel_value_last = 0.0
@@ -374,6 +378,7 @@ class CarController(CarControllerBase):
     if self.frame % 50 == 0:
       params = Params()
       self.max_angle_frames = params.get_int("MaxAngleFrames")
+      self.sk3_over90_mode = params.get_int("Sk3Over90Mode")
       steerMax = params.get_int("CustomSteerMax")
       steerDeltaUp = params.get_int("CustomSteerDeltaUp")
       steerDeltaDown = params.get_int("CustomSteerDeltaDown")
@@ -627,8 +632,18 @@ class CarController(CarControllerBase):
       self.mdps_noact_frames += 1
     else:
       self.mdps_noact_frames = 0
-    if self.mdps_noact_frames >= 10 and not angle_control:  # small debounce vs misreads
+    # KIA_EV_SK3: cut the request before the MDPS's 0.95 s fault above 90 degrees
+    # (sk3_over90). After a cut a dropped overlay gets zero torque at once, the
+    # only torque it latches at.
+    over90_cut = self.over90.update(self.sk3_over90_mode if self.sk3_long else 0, CC.latActive,
+                                    CS.out.steeringAngleDeg, int(round(getattr(CS, "steer_state", 1))) == 1)
+    noact_limit = 2 if self.over90.watching() else 10
+    if (self.mdps_noact_frames >= noact_limit and not angle_control) or over90_cut == CUT_ZERO:  # small debounce vs misreads
       apply_torque = 0
+    if over90_cut != CUT_NONE:
+      apply_steer_req = False
+      carlog.info("SK3 over-90 request cut %s angle=%.1f torque=%d cuts=%d overlay_drops=%d",
+                  over90_cut, CS.out.steeringAngleDeg, apply_torque, self.over90.cuts, self.over90.drops)
 
     # Hold torque with induced temporary fault when cutting the actuation bit
     torque_fault = CC.latActive and not apply_steer_req
