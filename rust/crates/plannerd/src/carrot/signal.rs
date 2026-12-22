@@ -32,6 +32,8 @@ pub struct PrepareRead<'a> {
     pub turning: bool,
     pub mode_changed: bool,
     pub geometry: &'a mut dyn Geometry,
+    /// `ModelVSignalDecel` inputs read with the preparation observation.
+    pub course: crate::signal::course::Frame,
 }
 /// Acquisition occurs at the same owner phases as source, after any parameter
 /// I/O and immediately before the corresponding state machine is evaluated.
@@ -69,6 +71,7 @@ impl SignalSource for Signals<'_> {
             turning: self.turning,
             mode_changed: false,
             geometry: self.geometry,
+            course: crate::signal::course::Frame::default(),
         })
     }
 }
@@ -105,6 +108,26 @@ impl CarrotPlanner {
             self.stopping_count = 0;
         }
     }
+    /// NOO's green (`noo_signal_stop.rs`) ends the hold left by the driver's own stop at a
+    /// red. Only with the camera's stop detection off (TrafficLightDetectMode 0): its own start
+    /// sign does this otherwise. A soft hold, a stop set by the driver or the signal guard stays.
+    pub(crate) fn start_on_noo_green(&mut self, clock: &mut impl FnMut() -> f64) -> bool {
+        if self.x_state != XState::E2eStopped
+            || self.config.traffic_light_mode != 0
+            || self.soft_hold_active != 0
+            || self.user_stop_distance >= 0.
+            || self.carrot_stay_stop
+            || self.start_guard.holding()
+        {
+            return false;
+        }
+        self.x_state = XState::E2eCruise;
+        self.actual_stop_distance = 0.;
+        self.stopping_count = 0;
+        self.add_signal_event(EventName::TrafficSignGreen, clock);
+        true
+    }
+
     pub(super) fn signal_start(
         &mut self,
         input: &Input<'_>,
@@ -176,8 +199,10 @@ impl CarrotPlanner {
         let Some(s) = signals else {
             self.prepare_decision = None;
             self.prepare_control_active = false;
+            self.course_frame = None;
             return;
         };
+        self.course_frame = Some(s.course.clone());
         if s.mode_changed {
             self.stop_prepare.reset_mode();
         }

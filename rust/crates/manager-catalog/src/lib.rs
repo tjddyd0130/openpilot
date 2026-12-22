@@ -105,6 +105,7 @@ pub enum Predicate {
     WebRtc,
     C3xLite,
     ClusterHud,
+    ObdBle,
     All(&'static [Predicate]),
     Any(&'static [Predicate]),
 }
@@ -153,7 +154,12 @@ impl Predicate {
             Always => true,
             Onroad => started,
             Offroad => !started,
-            Updated => params.get_bool("SoftwareMenu")?,
+            // updated exits at once when DisableUpdates is set. Since updated also
+            // runs onroad (#346), the manager then restarted it every loop, and a
+            // sample taken just after it exited raised processNotRunning ("TAKE
+            // CONTROL IMMEDIATELY") while driving. With updates disabled there is
+            // nothing for it to do, so it is not started at all.
+            Updated => params.get_bool("SoftwareMenu")? && !params.get_bool("DisableUpdates")?,
             DriverMonitoring => started || params.get_bool("IsDriverViewEnabled")?,
             DriverMonitoringModel => {
                 (started
@@ -174,6 +180,9 @@ impl Predicate {
             WebRtc => params.get_bool("CarrotVisionEnabled")?,
             C3xLite => started && params.get_bool("HardwareC3xLite")?,
             ClusterHud => caught(params.get_int("ClusterHud").map(|value| value == 1))?,
+            // Onroad only: offroad (or param off) stops obdd, which releases the BLE
+            // dongle for the phone app.
+            ObdBle => started && params.get_bool("ObdBleDongle")?,
             All(predicates) => {
                 for predicate in predicates {
                     if !predicate.evaluate(state, params, paths)? {

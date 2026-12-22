@@ -1,4 +1,5 @@
 pub mod centering;
+pub mod centering_strength;
 pub mod config;
 pub mod controller;
 mod feedback;
@@ -11,6 +12,7 @@ pub mod lane_change_boost;
 pub mod lateral;
 mod lateral_torque;
 pub mod longitudinal;
+pub mod parallax;
 pub mod parameters;
 pub mod physical_hold;
 pub mod pocket_hold;

@@ -41,7 +41,7 @@ The Drive page displays live video and driving state. Its usual layout contains 
 
 ### Live video and HUD
 
-With `CarrotVisionEnabled` on, you can start the web camera view while the external HUD is enabled. Simultaneous video use may increase device load; if video stutters, stop the web camera view and compare.
+With `CarrotVisionEnabled` on, you can start the web camera view while the external HUD is enabled. The camera selector in the camera view offers the road and wide cameras; the device default is `CarrotVisionCamera` (0 road, 1 wide). Without a wide camera, or when its video does not arrive, the view returns to the road camera. The driver camera is not offered because the view needs no login on the same network. Simultaneous video use may increase device load; if video stutters, stop the web camera view and compare.
 
 - Select `Start Drive Vision` to begin connecting to the camera stream.
 - The HUD may show vehicle speed, set speed, speed limit, following gap, lead vehicle, and driving alerts.
@@ -234,20 +234,17 @@ If only video is missing, check whether another browser owns the stream, whether
 ### External driving model selection (`carrot-wip`)
 
 In Tools, choose N16 Nav, Flip Flop, Light speed or Light speed 2 under **External driving model**. The choice saves automatically.
-The choice applies to both eGPU and Jetson. "Internal model" in the same dialog picks the model the comma itself runs: CD210 (default), Cheddar, POPv2, North Dakota or DTR6. POPv2 combines CD210's vision with a different comma policy (sunnypilot "Pop Model v2"). North Dakota is comma's April 2024 model, run as the 2024 openpilot ran it: 20 Hz history and steering from the model's own desired curvature (acceleration still follows the plan). It is two years older than the other models and has not been driven on this port yet. DTR6 is comma's "Down To Ride" model of August 2025 (sunnypilot "Down to Ride v6"), run with the 2025 openpilot's history (20 Hz, every fourth entry) and steering from the plan; not driven on this port yet either. It changes at the next ignition. While a model other than CD210 drives, a white badge (`CHEDDAR`, `POPV2`, `ND`, `DTR6`) shows at the top right of the driving view. If the chosen model cannot be loaded, the drive runs on CD210, a red badge (for example `POPV2 ERROR`) shows, and this dialog reports "Last drive ran: CD210 · POPv2 could not be loaded" with the reason. A model not installed on the device is shown as "not installed" and cannot be chosen.
+The choice applies to the **eGPU only**. A Jetlink App runs the model chosen in the App, and a Jetson has its own list in the same dialog. "Internal model" in the same dialog picks the model the comma itself runs: CD210 (default), Cheddar, POPv2, North Dakota, DTR6, Scarab or K-model Nav. POPv2 combines CD210's vision with a different comma policy (sunnypilot "Pop Model v2"). North Dakota is comma's April 2024 model, run as the 2024 openpilot ran it: 20 Hz history and steering from the model's own desired curvature (acceleration still follows the plan). It is two years older than the other models and has not been driven on this port yet. DTR6 is comma's "Down To Ride" model of August 2025 (sunnypilot "Down to Ride v6"), run with the 2025 openpilot's history (20 Hz, every fourth entry) and steering from the plan; not driven on this port yet either. Scarab is the on-device model of openpilot 1.0 (December 2026), the same file as carrot-wip's Scarab; it steers and accelerates from the model's own action output. On recorded drives, compared with external models (not with the other internal ones), it passed stopped cars with more room but ran closer to the inside of curves and turned weakly at low-speed intersections; not driven on this port yet. K-model Nav is a comma experiment (the same file as carrot-wip's K-model Nav; comma's commit says "DO NOT TRY") that takes the route map and the next maneuver, so it turns at intersections without an external device. While the route map reaches it, turn and keep desires are not sent, only lane changes; without a route or guidance both inputs are blank. It has about six times CD210's arithmetic and it is not known whether the comma runs it in time, so at the start one frame is timed on the real camera image: above 45 ms the drive runs on CD210 and this dialog shows "too slow: … ms a frame". Not driven yet. The internal model changes at the next ignition. While a model other than CD210 drives, a white badge (`CHEDDAR`, `POPV2`, `ND`, `DTR6`, `SCARAB`, `K-MODEL`) shows at the top right of the driving view. If the chosen model cannot be loaded, the drive runs on CD210, a red badge (for example `POPV2 ERROR`) shows, and this dialog reports "Last drive ran: CD210 · POPv2 could not be loaded" with the reason. A model not installed on the device is shown as "not installed" and cannot be chosen.
 Saving does not switch a running model. With ignition off and internet available, reboot
-both comma and Jetson to download, verify, and apply the choice. A new Jetson model also
-needs engine preparation. The eGPU downloads the official precompiled PKL without
+the comma to download, verify, and apply the choice. The eGPU downloads the official precompiled PKL without
 recompiling the driving model itself. At ignition the drive starts at once on the internal model
 while the eGPU model loads in the background (yellow `eGPU` badge). Once it is ready, the eGPU
 takes over when the car is stopped or the driver steers, and openpilot is not in control (green badge).
 
-A Jetlink App (Android tablet or phone) takes the choice at its next connection, without a reboot.
-The comma sends the choice while parked (ignition off) or with the ignition on in **P, stopped and not
-engaged**, and uploads the model over the cable when the App lacks it. In cars whose comma is powered
-from the harness and turns off with the ignition, choose in P. With the tablet already connected the
-link rejoins once within a second of choosing in P. During the upload and the App's engine preparation
-the comma drives on its internal model; while driving the App keeps the model it runs.
+Choose a Jetlink App's model (Android phone or tablet, Mac) in the App. The comma does not send the
+choice made here to the App; it uses whatever model the App has loaded. While the App has no model
+yet, the connection card shows "Choose a model in the Jetlink App" and the comma drives on its
+internal model.
 
 `NOO supported` identifies models accepting route images and navigation inputs. Currently
 N16 supports these inputs; Flip Flop, Light speed and Light speed 2 do not. This label does not establish current
@@ -295,7 +292,7 @@ The left panel shows the black-and-white route map the navigation model receives
 this page is open, Cluster HUD mode is `7`, or a navigation model or eGPU uses it. Without a destination, a
 position or guidance, the page shows why.
 
-`MapCarHeading` (default `1`) heads this map along the car's own heading; the position stays on the route as in
+`MapCarHeading` (default `2`) heads this map along the car's own heading (`3` computes that heading from the IMU yaw); the position stays on the route as in
 the original. The original (`0`) heads the map along the route 50 m behind and ahead, so the map turns toward a
 turn up to 50 m before the car does and stops matching the road in the camera. On logged drives the car
 heading cut N16's (without desire) position error 4 s into a turn from 3.61 m to 3.27 m. Below about 11 km/h or

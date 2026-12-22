@@ -4,7 +4,9 @@ use openpilot_desire::{command::CommandReader, helper::DesireHelper};
 use openpilot_driving_modeld::{
     bus::{self, Inputs},
     diagnostics::{thread_cpu, FrameTiming},
-    indicator, jetlink, noo, noo_aux, parameters,
+    indicator, jetlink, noo, noo_aux,
+    parallax::{self, Parallax},
+    parameters,
     publication::{Output, Publication, Sources},
     state::State,
     usb_selection, Error,
@@ -88,6 +90,13 @@ pub fn run(
         }
         None => process::model(&catalog, &layout, logger)?,
     };
+    if runtime.takes_route() {
+        if let Some(error) = process::too_slow(&mut runtime, &mut main, stop, logger)? {
+            selection_error = Some(error);
+            drop(runtime);
+            runtime = process::model(&catalog, &layout, logger)?;
+        }
+    }
     if let Some(error) = &selection_error {
         logger.emit(
             log_site!(),
@@ -145,7 +154,7 @@ pub fn run(
     )?;
     let mut state = State::new(
         longitudinal_delay,
-        parameters::float(&params, "VEgoStopping")? * 0.01,
+        parameters::stopping_speed(&params)?,
         parameters::float(&params, "CameraYawTrimDeg")? * 0.01,
     );
     let mut calibration = DrivingCalibration::default();
@@ -200,6 +209,9 @@ pub fn run(
     let mut external =
         openpilot_jetlink::runtime::Runtime::new(Path::new("/dev/shm/carrot-jetlink.sock"))?;
     let mut external_stored = None;
+    // Carrot's Springbock with Parallax: local head for phone v3, host head for Jetson v2.
+    let mut parallax: Option<Parallax> = None;
+    let mut parallax_kind: Option<bool> = None;
     let mut external_display = jetlink::ModelStatusWriter::new(std::path::Path::new(
         openpilot_jetlink::status::MODEL_STATUS,
     ));
@@ -270,6 +282,7 @@ pub fn run(
             longitudinal_time: longitudinal,
             speed: f64::from(sources.car.get_v_ego()),
         };
+        runtime.update_route(!internal_stale);
         runtime.update_inputs(model_controls);
         let start = Instant::now();
         let inference_started = process::monotonic();
@@ -344,9 +357,10 @@ pub fn run(
             noo_aux_filter
                 .set_map_lanes(lanes.map_or(0, |l| l.count), lanes.map_or(0, |l| l.current));
         }
-        let navigation = navigation_input
+        let mut navigation = navigation_input
             .update(
                 usb_navigation.is_some() || external.navigation_model(),
+                external.noo_v8() && usb_navigation.is_none(),
                 v_ego,
                 || match noo_vector {
                     Some(vector) => noo::without_recognizer(vector),
@@ -373,6 +387,87 @@ pub fn run(
         if let Some(model) = usb_navigation {
             model.set_navigation(&navigation)?;
         }
+        let desired_parallax = if external.host_parallax().is_some() {
+            Some(true)
+        } else if external.parallax_model() {
+            Some(false)
+        } else {
+            None
+        };
+        if parallax_kind != desired_parallax {
+            parallax_kind = desired_parallax;
+            parallax = None;
+            if let Some(host) = parallax_kind {
+                let created = if host {
+                    Parallax::new_host()
+                } else {
+                    Parallax::new()
+                };
+                match created {
+                    Ok(ready) => parallax = Some(ready),
+                    Err(error) => {
+                        logger.emit(
+                            log_site!(),
+                            Record::text(Level::Error, format!("Parallax unavailable: {error}")),
+                        )?;
+                    }
+                }
+            }
+        }
+        let calibrated = calibration.angles();
+        let mut turn = openpilot_jetlink::noo_v8::Turn::default();
+        let mut host_parallax_tail = None;
+        if let Some(parallax) = &mut parallax {
+            let speed = parallax.observe(
+                &subscribers.state,
+                sources.car,
+                &params,
+                parallax::Frame {
+                    id: frame.metadata.frame_id,
+                    eof: frame.metadata.timestamp_eof,
+                    sof: frame.metadata.timestamp_sof,
+                    extra_sof: extra_frame.metadata.timestamp_sof,
+                    calibrated: extra.is_some() && calibrated.is_some() && !dropped.prepare_only,
+                    right_hand_drive: sources.monitoring.get_is_r_h_d(),
+                },
+                inference_started,
+            )?;
+            if external.noo_v8() {
+                // carrot's noo_v8.pack: no turn without the car's motion.
+                if speed.is_none() {
+                    navigation.fill(0.);
+                }
+                turn.speed = speed.unwrap_or_default();
+                turn.route = navigation_input.route(&navigation);
+            }
+            if let Some(mode) = external.host_parallax() {
+                let layout = extra_frame.buffer.layout;
+                let wide = calibrated.map(|rpy| parallax::Wide {
+                    luma: extra_frame.buffer.bytes(),
+                    stride: layout.stride,
+                    width: layout.width,
+                    height: layout.height,
+                    rpy,
+                });
+                let live_route_id = if mode.is_noo_v8() {
+                    openpilot_mapsd::output::route_live(
+                        Path::new(openpilot_mapsd::output::PATH),
+                        (inference_started * 1e9) as u64,
+                    )
+                    .filter(|&(_, live)| live)
+                    .map_or(0, |(id, _)| id)
+                } else {
+                    0
+                };
+                host_parallax_tail = Some(parallax.prepare_host_wire(
+                    mode,
+                    sources.car,
+                    wide,
+                    &navigation,
+                    live_route_id,
+                )?);
+            }
+        }
         external.begin(
             openpilot_jetlink::runtime::FrameInput {
                 controls,
@@ -384,6 +479,8 @@ pub fn run(
                 traffic,
                 action: [lateral as f32, longitudinal as f32],
                 navigation,
+                turn,
+                host_parallax_tail,
             },
             || {
                 runtime
@@ -400,6 +497,24 @@ pub fn run(
         // run on the internal model. The internal model's history goes stale
         // meanwhile and is cleared before its next run.
         let external_frame = external.awaiting_frame() && !runtime.uses_usb();
+        if let Some(parallax) = &mut parallax {
+            if external.status.decision.reset_required {
+                parallax.reset();
+            }
+            if external.host_parallax().is_none() {
+                // Local head (phone v3): runs while the phone has this frame, on
+                // the features of the frame before.
+                let layout = extra_frame.buffer.layout;
+                let wide = calibrated.map(|rpy| parallax::Wide {
+                    luma: extra_frame.buffer.bytes(),
+                    stride: layout.stride,
+                    width: layout.width,
+                    height: layout.height,
+                    rpy,
+                });
+                parallax.step(external.take_row(), wide, external_frame)?;
+            }
+        }
         let prediction = if external_frame {
             internal_stale = true;
             Ok(None)
@@ -482,6 +597,7 @@ pub fn run(
             let pending_aux = prediction.noo_aux.as_ref().map(|aux| {
                 let aux_now = process::monotonic();
                 let mut next = noo_aux_filter.clone();
+                next.set_vision(noo_aux::read_vision(&subscribers.state, aux_now));
                 let out = next.update(aux, v_ego, aux_now);
                 noo_line_block = out.line_block;
                 (aux, next, out, (aux_now * 1e9) as u64, noo_aux::boot_ns())
@@ -497,6 +613,12 @@ pub fn run(
                 sources.navigation
             } else {
                 idle_navigation
+            };
+            let answer = match (&mut parallax, external.row()) {
+                (Some(parallax), Some(row)) => {
+                    Some(parallax.answer(row, external.noo_v8(), sources.car, &turn.route)?)
+                }
+                _ => None,
             };
             let previous_action = state.previous_action;
             let mut messages = publication.build(
@@ -520,6 +642,7 @@ pub fn run(
                         external.status.decision.source,
                         runtime.raw_predictions(),
                     )?,
+                    curvature: answer.as_ref().and_then(|answer| answer.noo_curvature),
                 },
                 Sources {
                     car: sources.car,
@@ -582,6 +705,28 @@ pub fn run(
             }
             jetlink::persist(&params, &mut external_stored, &external.status)?;
             jetlink::publication(&mut messages, &external.status, fresh)?;
+            if let (Some(parallax), Some(answer)) = (&mut parallax, &answer) {
+                let now = process::monotonic();
+                let model_curvature = messages.model_curvature;
+                let event::ModelV2(model) = messages.model.get_root::<event::Builder>()?.which()?
+                else {
+                    return Err(Error::Contract("model output event"));
+                };
+                parallax.publish(
+                    model?,
+                    answer,
+                    &prediction,
+                    sources.car,
+                    sources.control.get_lat_active()
+                        && sources.car.get_can_valid()
+                        && subscribers.state.topic("carControl")?.fresh(now, 0.15)
+                        && publication.desire.lane_change_state
+                            == openpilot_desire::types::State::Off,
+                    model_curvature,
+                    inference_started,
+                    now,
+                )?;
+            }
             publishers.send(
                 "modelV2",
                 &capnp::serialize::write_message_to_words(&messages.model),

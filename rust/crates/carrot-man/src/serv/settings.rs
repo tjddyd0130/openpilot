@@ -9,6 +9,9 @@ const fn default_one() -> f64 {
 const fn default_three() -> f64 {
     3.0
 }
+const fn default_camera_end() -> f64 {
+    7.0
+}
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Settings {
@@ -16,6 +19,8 @@ pub struct Settings {
     pub bump_time: f64,
     pub bump_end_distance: f64,
     pub control_end: f64,
+    #[serde(default = "default_camera_end")]
+    pub vehicle_control_end: f64,
     pub rear_hold_distance: f64,
     pub control_mode: i64,
     pub vehicle_can_control: i64,
@@ -34,6 +39,14 @@ pub struct Settings {
     pub vehicle_junction_assist: bool,
     pub camera_control_mode: i64,
     pub safety_factor: f64,
+    /// GpsSpeedCalib on: the learned true speed / vEgo (speed_calib.rs), so
+    /// camera and section targets mean true speed. 0 = targets unchanged.
+    #[serde(default)]
+    pub gps_speed_ratio: f64,
+    /// VehicleNaviSectionAvgControl: card already gives an unlocked section
+    /// allowance in cluster speed, so gps_speed_ratio leaves the section alone.
+    #[serde(default)]
+    pub section_avg_control: bool,
     pub deceleration: f64,
     pub countdown_mode: i64,
     pub turn_speed_mode: i64,
@@ -62,6 +75,27 @@ pub struct Settings {
     /// main line where the node-link's ramp meets it; see merge.rs.
     #[serde(default)]
     pub atc_merge: bool,
+    /// UseHiPass (default off): no ATC slowdown at a tollgate.
+    #[serde(default)]
+    pub use_hipass: bool,
+    /// VehicleNaviRouteDrive (default off): stock-navigation TBT drives ATC
+    /// without an external navigation (vehicle_tbt.rs).
+    #[serde(default)]
+    pub vehicle_navi_route_drive: bool,
+    /// VehicleNaviAtcSeparateSettings and the VehicleNaviAtc* values used
+    /// instead of AutoTurnControl* while stock TBT drives ATC.
+    #[serde(default)]
+    pub vehicle_navi_atc_separate: bool,
+    #[serde(default)]
+    pub vehicle_navi_atc_mode: i64,
+    #[serde(default)]
+    pub vehicle_navi_atc_turn_speed: f64,
+    #[serde(default)]
+    pub vehicle_navi_atc_highway_speed: f64,
+    #[serde(default)]
+    pub vehicle_navi_atc_turn_end: f64,
+    #[serde(default)]
+    pub vehicle_navi_atc_map_change: bool,
     pub curve_lower_limit: f64,
     /// AutoCurveSpeedTurnLowerLimit (km/h, 0 = off): the vision and route
     /// curve floor near an intersection turn, in place of curve_lower_limit.
@@ -91,6 +125,14 @@ impl Settings {
             num_traits::ToPrimitive::to_f64(&integer(key)?)
                 .ok_or(crate::Error::Contract("integer Params conversion"))
         };
+        let camera_end = |key: &str| -> Result<f64, crate::Error> {
+            let seconds = params.get_scalar_or_default(key, |raw| {
+                std::str::from_utf8(raw).ok()?.trim().parse::<u8>().ok()
+            })?;
+            Ok(seconds
+                .filter(|v| (3..=20).contains(v))
+                .map_or_else(default_camera_end, f64::from))
+        };
         let map_turn = params.get("MapTurnSpeedFactor")?.unwrap_or_default();
         let map_turn = openpilot_calibrationd::parameters::parse_float(&map_turn)
             .map_err(|_| crate::Error::Contract("invalid float Params"))?;
@@ -117,7 +159,8 @@ impl Settings {
             bump_speed: value("AutoNaviSpeedBumpSpeed")?,
             bump_time: value("AutoNaviSpeedBumpTime")?,
             bump_end_distance: value("AutoNaviSpeedBumpEndDistance")?.clamp(0., 5000.) * 0.01,
-            control_end: value("AutoNaviSpeedCtrlEnd")?,
+            control_end: camera_end("AutoNaviSpeedCtrlEnd")?,
+            vehicle_control_end: camera_end("VehicleNaviSpeedCtrlEnd")?,
             rear_hold_distance: value("AutoNaviRearCameraHoldDistance")?.clamp(0., 300.),
             control_mode: integer("AutoNaviSpeedCtrlMode")?,
             vehicle_can_control: integer("VehicleNaviCanControl")?.clamp(0, 3),
@@ -132,7 +175,7 @@ impl Settings {
             vehicle_curve_speed_factor: {
                 let raw = integer("VehicleNaviCurveSpeedFactor")?;
                 let factor = if raw <= 0 { 100 } else { raw };
-                (factor as f64 * 0.01).clamp(0.5, 2.0)
+                (factor as f64 * 0.01).clamp(0.5, 3.0)
             },
             vehicle_curve_control_end: {
                 match params.get("VehicleNaviCurveCtrlEnd")? {
@@ -143,6 +186,13 @@ impl Settings {
             vehicle_junction_assist: params.get_bool("VehicleNaviJunctionAssist")?,
             camera_control_mode: integer("VehicleSpeedCameraControlMode")?.clamp(0, 3),
             safety_factor: value("AutoNaviSpeedSafetyFactor")? * 0.01,
+            gps_speed_ratio: if params.get_bool("GpsSpeedCalib")? {
+                let raw = params.get("GpsSpeedRatio")?.unwrap_or_default();
+                openpilot_calibrationd::parameters::parse_float(&raw).unwrap_or(0.)
+            } else {
+                0.
+            },
+            section_avg_control: params.get_bool("VehicleNaviSectionAvgControl")?,
             deceleration: value("AutoNaviSpeedDecelRate")? * 0.01,
             countdown_mode: integer("AutoNaviCountDownMode")?,
             turn_speed_mode: integer("TurnSpeedControlMode")?,
@@ -151,9 +201,10 @@ impl Settings {
             auto_turn_map_change: integer("AutoTurnMapChange")?,
             auto_turn_control: integer("AutoTurnControl")?,
             auto_turn_end: value("AutoTurnControlTurnEnd")?,
-            atc_lane_count: params.get("AtcLaneCount")?.is_none() || integer("AtcLaneCount")? == 1,
-            atc_turn_point_shift: params.get("AtcTurnPointShift")?.is_none()
-                || integer("AtcTurnPointShift")? == 1,
+            // Rust-only ATC options: off unless set, as in joongyu01/carrot-wip-dev.
+            atc_lane_count: params.get("AtcLaneCount")?.is_some() && integer("AtcLaneCount")? == 1,
+            atc_turn_point_shift: params.get("AtcTurnPointShift")?.is_some()
+                && integer("AtcTurnPointShift")? == 1,
             atc_lane_change_time: params
                 .get("AtcLaneChangeTime")?
                 .and_then(|v| std::str::from_utf8(&v).ok()?.trim().parse::<f64>().ok())
@@ -161,7 +212,18 @@ impl Settings {
                 .unwrap_or(8.)
                 .clamp(3., 15.),
             atc_gap_seek: params.get("AtcGapSeek")?.is_some() && integer("AtcGapSeek")? == 1,
-            atc_merge: params.get("AtcMerge")?.is_none() || integer("AtcMerge")? == 1,
+            atc_merge: params.get("AtcMerge")?.is_some() && integer("AtcMerge")? == 1,
+            use_hipass: params.get_bool("UseHiPass")?,
+            vehicle_navi_route_drive: params.get_bool("VehicleNaviRouteDrive")?,
+            vehicle_navi_atc_separate: params.get_bool("VehicleNaviAtcSeparateSettings")?,
+            // carrot_serv `_get_int_param(key, default)`: the default when unreadable.
+            vehicle_navi_atc_mode: integer("VehicleNaviAtcMode").unwrap_or(0),
+            vehicle_navi_atc_turn_speed: integer("VehicleNaviAtcTurnSpeed").unwrap_or(20) as f64,
+            vehicle_navi_atc_highway_speed: (integer("VehicleNaviAtcHighwaySpeed").unwrap_or(0)
+                as f64)
+                .clamp(0., 120.),
+            vehicle_navi_atc_turn_end: integer("VehicleNaviAtcTurnEnd").unwrap_or(6) as f64,
+            vehicle_navi_atc_map_change: params.get_bool("VehicleNaviAtcMapChange")?,
             curve_lower_limit: num_traits::ToPrimitive::to_f64(&curve_lower)
                 .ok_or(crate::Error::Contract("curve lower limit conversion"))?,
             // Unset or unreadable means off: the ordinary floor everywhere.
@@ -176,5 +238,33 @@ impl Settings {
             curve_factor: value("AutoCurveSpeedFactor")? * 0.01,
             language: language.into(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Settings;
+
+    #[test]
+    fn camera_times_default_independently_for_missing_or_invalid_values() {
+        let root = tempfile::tempdir().unwrap();
+        let params = openpilot_params::Params::open(root.path(), "d").unwrap();
+        params.put("AutoCurveSpeedLowerLimit", b"30").unwrap();
+        let times = || {
+            let s = Settings::read(&params).unwrap();
+            (s.control_end, s.vehicle_control_end)
+        };
+        assert_eq!(times(), (7., 7.));
+        params.put("AutoNaviSpeedCtrlEnd", b"3").unwrap();
+        for raw in ["", "2", "21", "12s", "6.5", "999999999999"] {
+            params
+                .put("VehicleNaviSpeedCtrlEnd", raw.as_bytes())
+                .unwrap();
+            assert_eq!(times(), (3., 7.));
+        }
+        params.put("VehicleNaviSpeedCtrlEnd", b"20").unwrap();
+        assert_eq!(times(), (3., 20.));
+        params.put("AutoNaviSpeedCtrlEnd", b"\xff").unwrap();
+        assert_eq!(times(), (7., 20.));
     }
 }

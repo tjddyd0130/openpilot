@@ -2382,6 +2382,7 @@ dependencies = [
  "openpilot-cereal",
  "openpilot-logmessaged",
  "openpilot-managed-entry",
+ "openpilot-mapsd",
  "openpilot-messaging",
  "openpilot-navd",
  "openpilot-params",
@@ -2502,6 +2503,7 @@ dependencies = [
  "openpilot-mapsd",
  "openpilot-messaging",
  "openpilot-msgq",
+ "openpilot-obdd",
  "openpilot-params",
  "openpilot-process-supervision",
  "openpilot-runtime-core",
@@ -2815,6 +2817,7 @@ dependencies = [
  "capnp",
  "libc",
  "openpilot-cereal",
+ "openpilot-control-policy",
  "openpilot-desire",
  "openpilot-jetlink",
  "openpilot-logging",
@@ -2824,6 +2827,7 @@ dependencies = [
  "openpilot-model-runtime",
  "openpilot-modeld",
  "openpilot-msgq",
+ "openpilot-parallax",
  "openpilot-params",
  "openpilot-usbgpu",
  "rustix",
@@ -2961,6 +2965,7 @@ dependencies = [
  "openpilot-messaging",
  "openpilot-modeld",
  "openpilot-msgq",
+ "openpilot-parallax",
  "openpilot-params",
  "openpilot-runtime-core",
  "regex",
@@ -3341,6 +3346,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "openpilot-obdd"
+version = "0.1.0"
+dependencies = [
+ "capnp",
+ "dbus",
+ "openpilot-bluetooth",
+ "openpilot-cereal",
+ "openpilot-managed-entry",
+ "openpilot-messaging",
+ "openpilot-params",
+ "rustix",
+ "serde_json",
+ "signal-hook",
+ "thiserror 2.0.21",
+ "tokio",
+]
+
+[[package]]
 name = "openpilot-onnx-runtime"
 version = "0.1.0"
 dependencies = [
@@ -3413,6 +3436,15 @@ dependencies = [
  "signal-hook",
  "thiserror 2.0.21",
  "unicode-general-category 0.6.0",
+]
+
+[[package]]
+name = "openpilot-parallax"
+version = "0.1.0"
+dependencies = [
+ "rustfft",
+ "serde_json",
+ "thiserror 2.0.21",
 ]
 
 [[package]]

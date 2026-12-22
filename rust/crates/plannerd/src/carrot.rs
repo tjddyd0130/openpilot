@@ -17,6 +17,7 @@ use serde::{Deserialize, Serialize};
 mod config;
 mod desire;
 mod navigation;
+mod paddle;
 mod signal;
 mod traffic;
 mod update;
@@ -50,9 +51,12 @@ pub struct Navigation {
     pub traffic_state: i32,
     pub active_carrot: i32,
     pub x_dist_to_turn: f64,
+    pub x_turn_info: i32,
+    pub vehicle_navi_atc_active: bool,
     pub desired_speed: f64,
     pub vehicle_navi_junction_type: u8,
     pub vehicle_navi_junction_distance: i32,
+    pub external_navigation_connected: bool,
 }
 
 pub struct Input<'a> {
@@ -95,7 +99,7 @@ pub struct CarrotPlanner {
     pub x_stop: f64,
     pub actual_stop_distance: f64,
     stopping_count: u32,
-    traffic_starting_count: u32,
+    pub(crate) traffic_starting_count: u32,
     pub user_stop_distance: f64,
     start_sign_count: u64,
     stop_sign_count: u64,
@@ -131,10 +135,13 @@ pub struct CarrotPlanner {
     pub start_decision: Option<crate::signal::start::Decision>,
     pub prepare_decision: Option<crate::signal::prepare::Decision>,
     pub prepare_control_active: bool,
+    /// carrot `_prepare_runtime` course data (`ModelVSignalDecel`).
+    pub course_frame: Option<crate::signal::course::Frame>,
     start_guard: crate::signal::start::Guard,
     signal_stop_owned: bool,
     stop_prepare: crate::signal::prepare::Prepare,
     pub vehicle_navi_junction_accel_limited: bool,
+    paddle: paddle::PaddleStop,
 }
 
 impl CarrotPlanner {
@@ -202,10 +209,12 @@ impl CarrotPlanner {
             start_decision: None,
             prepare_decision: None,
             prepare_control_active: false,
+            course_frame: None,
             start_guard: crate::signal::start::Guard::default(),
             signal_stop_owned: false,
             stop_prepare: crate::signal::prepare::Prepare::default(),
             vehicle_navi_junction_accel_limited: false,
+            paddle: paddle::PaddleStop::default(),
         })
     }
 
@@ -255,6 +264,20 @@ impl CarrotPlanner {
         if !self.events.contains(&event) {
             self.insert_event(event);
         }
+    }
+
+    /// carrot `longitudinalPlan.events = carrot.events`: the signal events and
+    /// the Tesla CAN stop's. Any other event fails the whole publication.
+    pub fn publishable_event(name: EventName) -> bool {
+        matches!(
+            name,
+            EventName::AudioRefuse
+                | EventName::TrafficStopping
+                | EventName::TrafficSignGreen
+                | EventName::TrafficSignChanged
+                | EventName::TeslaTrafficStopTakeover
+                | EventName::TeslaTrafficStopWarning
+        )
     }
 
     fn add_event(&mut self, event: EventName, clock: &mut impl FnMut() -> f64) {
@@ -520,6 +543,35 @@ mod stop_release_tests {
     }
 
     #[test]
+    fn a_red_light_at_the_end_of_a_curve_starts_a_stop_but_a_turn_does_not() -> Result<(), Error> {
+        let car = CarState {
+            v_ego: 17.8,
+            ..CarState::default()
+        };
+        let radar = Radar::default();
+        for (y, end_speed, stops) in [
+            (0., 1., true),
+            (-12., 1., true),
+            (12., 1., true),
+            (-12., 6., false),
+            (-20., 1., false),
+        ] {
+            let mut model = Model::default();
+            model.position.x = vec![105.; 33];
+            model.position.y = vec![y; 33];
+            model.velocity.x = vec![17.8, end_speed];
+            let mut planner = CarrotPlanner::new(&mut Settings)?;
+            let mut input = observation(&car, &model, &radar);
+            for _ in 0..10 {
+                input.model_ns += 50_000_000;
+                step(&mut planner, &input)?;
+            }
+            assert_eq!(planner.x_state == XState::E2eStop, stops, "{y} {end_speed}");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn gap_relief_needs_matching_model_and_lamp_directions() -> Result<(), Error> {
         use crate::lane_change_gap::Reason;
         use openpilot_cereal::log_capnp::{LaneChangeDirection as D, LaneChangeState};
@@ -780,6 +832,8 @@ mod stop_release_tests {
         ] {
             let mut planner = CarrotPlanner::new(&mut Settings)?;
             planner.x_state = XState::E2eStop;
+            // E2eStop is entered from a red frame (pin's red-evidence rule).
+            planner.frames_since_red = 0;
             planner.actual_stop_distance = 25.;
             planner.stop_distance = 25.;
             planner.x_stop = 25.;
@@ -846,6 +900,8 @@ mod stop_release_tests {
         for explicit_loss in [false, true] {
             let mut planner = CarrotPlanner::new(&mut Settings)?;
             planner.x_state = XState::E2eStop;
+            // E2eStop is entered from a red frame (pin's red-evidence rule).
+            planner.frames_since_red = 0;
             planner.actual_stop_distance = 40.;
             planner.stop_distance = 40.;
             planner.x_stop = 40.;
@@ -977,5 +1033,39 @@ mod stop_release_tests {
                 .unwrap();
             assert_eq!(planner.x_state == XState::E2eCruise, released, "{count}");
         }
+    }
+}
+
+#[cfg(test)]
+mod tesla_event_tests {
+    use super::*;
+    struct Settings;
+    impl Parameters for Settings {
+        fn integer(&mut self, key: &'static str) -> Result<i32, Error> {
+            Ok(if key == "MyDrivingMode" { 3 } else { 0 })
+        }
+        fn float(&mut self, _: &'static str) -> Result<f64, Error> {
+            Ok(0.)
+        }
+    }
+
+    /// Every event the planner adds must pass the publication check, or the
+    /// whole longitudinalPlan fails, as a Tesla stop warning used to.
+    #[test]
+    fn tesla_stop_events_publish_with_the_signal_events() {
+        let mut planner = CarrotPlanner::new(&mut Settings).unwrap();
+        planner.add_tesla_event(true, &mut || 0.);
+        planner.add_tesla_event(false, &mut || 0.);
+        assert_eq!(planner.events.len(), 2);
+        let signal = [
+            EventName::AudioRefuse,
+            EventName::TrafficStopping,
+            EventName::TrafficSignGreen,
+            EventName::TrafficSignChanged,
+        ];
+        for name in planner.events.iter().copied().chain(signal) {
+            assert!(CarrotPlanner::publishable_event(name), "{name:?}");
+        }
+        assert!(!CarrotPlanner::publishable_event(EventName::PandaCanFault));
     }
 }

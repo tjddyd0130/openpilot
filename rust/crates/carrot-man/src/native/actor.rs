@@ -1,12 +1,12 @@
 use super::{
-    clock,
     config::Config,
-    parameters::{self, Writes},
+    parameters::{self, Write, Writes},
 };
 use crate::{
     curve::VisionCurveSpeed,
     geos::Geos,
     owner::{packet, Owner},
+    speed_calib::{GpsSpeedCalib, Stored},
     Error,
 };
 use openpilot_messaging::{
@@ -99,6 +99,8 @@ pub fn run(config: Config) -> Result<(), Error> {
     let mut sub = SubMaster::for_runtime(&topics, Options::default())?;
     let mut publisher = PubMaster::for_runtime(&["carrotMan", "navRoute", "navInstructionCarrot"])?;
     let mut vision = VisionCurveSpeed::default();
+    // Learns GpsSpeedRatio every drive, toggle or not.
+    let mut calib = GpsSpeedCalib::default();
     let geos = config
         .geos_library
         .as_ref()
@@ -143,6 +145,11 @@ pub fn run(config: Config) -> Result<(), Error> {
                 network_connected: &network_connected,
                 broadcast: &mut broadcast,
                 gps,
+            })
+            .and_then(|()| {
+                let sample = super::bus::speed_calib(&sub.state, gps)?;
+                let saved = calib.update(&sample, || Stored::read(&params));
+                saved.map_or(Ok(()), |saved| writes.send(Write::Calib(saved)))
             });
             if let Err(error) = result {
                 eprintln!("carrot_man broadcast loop: {error}");
@@ -153,12 +160,16 @@ pub fn run(config: Config) -> Result<(), Error> {
         }
         match receive.recv_timeout(next.saturating_duration_since(Instant::now())) {
             Ok(request) => {
-                let result = dispatch(&mut owner, request.action, &params, &writes, &mut publisher);
+                let result = dispatch(&mut owner, request.action, &params, &writes);
                 let _ = request.reply.send(result);
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
+    }
+    // Manager stop mid-drive: keep this drive's samples.
+    if let Some(saved) = calib.finish() {
+        writes.send(Write::Calib(saved))?;
     }
     Ok(())
 }
@@ -168,7 +179,6 @@ fn dispatch(
     action: Action,
     params: &openpilot_params::Params,
     writes: &Writes,
-    publisher: &mut PubMaster,
 ) -> Result<Response, Error> {
     match action {
         Action::PeerTcp(token, peer) => {
@@ -198,15 +208,7 @@ fn dispatch(
                 .store
                 .record_transport_loss(source, &session, now);
         }
-        Action::Route(points, complete) => {
-            if let Some(coordinates) = super::dispatch::binary_route(owner, points, complete)? {
-                publisher.send(
-                    "navRoute",
-                    &crate::wire::route(&coordinates, clock::timestamp()?)?,
-                )?;
-                super::dispatch::route_destination(owner, params)?;
-            }
-        }
+        Action::Route(points, complete) => super::dispatch::binary_route(owner, &points, complete),
         Action::Health => return Ok(Response::Health(owner.events.health())),
         Action::Kisa(data) => {
             if let Err(error) = super::network::apply_kisa(&mut owner.serv, data) {

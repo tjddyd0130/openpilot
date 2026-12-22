@@ -1,6 +1,5 @@
 //! Native Jetlink contract, source policy and deadline-bounded local transport.
 pub mod adapter;
-pub mod app_pick;
 pub mod aux;
 pub mod client;
 pub mod contract;
@@ -12,7 +11,9 @@ pub mod hud;
 pub mod jetson_pick;
 pub mod mobile;
 pub mod model_spec;
+pub mod noo_v8;
 pub mod owner;
+pub mod parallax_wire;
 pub mod park;
 pub mod peer;
 pub mod phase;

@@ -36,6 +36,7 @@ pub struct CanSetup<'a> {
 }
 
 pub struct State {
+    pub(super) bvm_sync: Option<super::bvm::ReverseSync>,
     pub config: CarConfig,
     pub settings: Params,
     pub inputs: Inputs,
@@ -44,7 +45,6 @@ pub struct State {
     pub vehicle_gps: super::vehicle_gps::VehicleGps,
     pub navigation_policy: super::navigation::policy::Policy,
     pub navigation_config: super::navigation::policy::Config,
-    pub navigation_long_press: bool,
     pub soft_hold: i16,
     pub speedcam_engaged: bool,
     pub speedcam_v_cruise: f64,
@@ -80,6 +80,15 @@ pub struct State {
     pub steering_rate_sign: super::canfd_signals::SteeringRateSign,
     pub trailer_connected: bool,
     pub trailer_count: u32,
+    /// joongyu01/carrot-wip-dev: naviRoundabout / naviTunnel (`lane_hold`),
+    /// `[RoundaboutLaneChangeHold, TunnelLaneChangeHold]` and the frames
+    /// since they were last read.
+    pub lane_hold: super::lane_hold::LaneHold,
+    pub lane_hold_settings: [bool; 2],
+    pub lane_hold_refresh: u32,
+    /// carState.naviMotorway (`motorway`): frames in a row with a fresh
+    /// stock HDA LinkClass 1.
+    pub motorway_frames: u32,
     pub avh_latched: bool,
     pub avh_grace: u32,
     pub scc_hold: bool,
@@ -154,6 +163,7 @@ impl State {
                 && config.longitudinal,
         );
         Ok(Self {
+            bvm_sync: super::bvm::ReverseSync::for_car(&config.candidate, config.bus.ecan),
             config,
             settings,
             inputs,
@@ -162,7 +172,6 @@ impl State {
             navigation,
             vehicle_gps: super::vehicle_gps::VehicleGps::default(),
             navigation_policy: super::navigation::policy::Policy::default(),
-            navigation_long_press: false,
             soft_hold: 0,
             speedcam_engaged: false,
             speedcam_v_cruise: 0.,
@@ -195,6 +204,10 @@ impl State {
             steering_rate_sign: super::canfd_signals::SteeringRateSign::default(),
             trailer_connected: false,
             trailer_count: 0,
+            lane_hold: super::lane_hold::LaneHold::default(),
+            lane_hold_settings: [false; 2],
+            lane_hold_refresh: 0,
+            motorway_frames: 0,
             avh_latched: false,
             avh_grace: 0,
             scc_hold: false,
@@ -229,32 +242,34 @@ impl State {
         } else {
             super::state_legacy::update(self, ret.reborrow(), now)?;
         }
+        if let Some(sync) = &mut self.bvm_sync {
+            let reverse = ret.reborrow_as_reader().get_gear_shifter() == Ok(GearShifter::Reverse);
+            sync.observe_packets(packets, reverse);
+        }
         let [valid, timeout] = self.inputs.validity();
         ret.set_can_valid(valid);
         ret.set_can_timeout(timeout);
-        if super::vehicle_gps::supported(&self.inputs.pt.dbc) {
-            let stamp = self
-                .inputs
-                .pt
-                .states
-                .get(&0x374)
-                .and_then(|s| s.timestamps.back())
-                .copied()
-                .unwrap_or(0);
-            let raw = self
-                .inputs
-                .pt
-                .raw
-                .get(&0x374)
-                .map_or(&[][..], Vec::as_slice);
+        let pt = &self.inputs.pt;
+        let legacy = super::vehicle_gps::supported(&pt.dbc);
+        let canfd = super::vehicle_gps::supported_canfd(&pt.dbc);
+        if legacy || canfd {
+            let source = |address: u32| super::vehicle_gps::Source {
+                stamp: pt
+                    .states
+                    .get(&address)
+                    .and_then(|s| s.timestamps.back())
+                    .copied()
+                    .unwrap_or(0),
+                raw: pt.raw.get(&address).map_or(&[][..], Vec::as_slice),
+            };
             let speed = f64::from(ret.reborrow_as_reader().get_v_ego());
             let reverse = ret.reborrow_as_reader().get_gear_shifter()? == GearShifter::Reverse;
             self.vehicle_gps
                 .update(
-                    self.inputs.pt.last_update,
-                    stamp,
-                    self.inputs.pt.bus_timeout(),
-                    raw,
+                    pt.last_update,
+                    legacy.then(|| source(0x374)),
+                    canfd.then(|| source(0x206)),
+                    pt.bus_timeout(),
                     speed,
                     reverse,
                 )

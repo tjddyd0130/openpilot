@@ -9,6 +9,12 @@ pub const NAVIGATION_FLOATS: usize = 47;
 /// `nav_map` bytes (uint8 256x256) sent after the packed floats when a frame
 /// carries a new map (wire flag NAV_MAP).
 pub const NAV_MAP_BYTES: usize = 256 * 256;
+/// What comma's modeld gives an extra input when the server names no value:
+/// 1.0 in every behavior-conditioned model so far.
+const EXTRA_INPUT_VALUES: [(&str, f32); 1] = [("behavior_cond", 1.0)];
+/// An extra input is conditioning, a few floats a frame; a bigger one needs
+/// code that knows what it is.
+const MAX_EXTRA_FLOATS: usize = 64;
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 pub struct ModelSpec {
     pub sha256: String,
@@ -19,6 +25,15 @@ pub struct ModelSpec {
     pub input_shapes: BTreeMap<String, Vec<usize>>,
     pub output_shapes: BTreeMap<String, Vec<usize>>,
     pub output_slices: BTreeMap<String, Vec<Option<i64>>>,
+    /// The inputs beyond the camera, the scalars, navigation and the graph's
+    /// own state that the server stages from the last packed floats, in name
+    /// order (`behavior_cond`). A server from before them names none, and a
+    /// graph with such an input is refused then.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_inputs: Vec<String>,
+    /// What comma's modeld gives each, as the App's model index publishes it.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extra_input_values: BTreeMap<String, f32>,
 }
 fn default_frame_skip() -> usize {
     4
@@ -50,6 +65,60 @@ impl ModelSpec {
     /// and the 47-float maneuver input beside the camera.
     pub fn navigation(&self) -> bool {
         self.input_shapes.contains_key("nav_map") || self.input_shapes.contains_key("navigation")
+    }
+    /// The graph also returns the camera features Parallax reads.
+    pub fn parallax(&self) -> bool {
+        // The original Springbock exposes these same features without a
+        // named slice. Only accept that exception for the exact stock file.
+        self.has("parallax_vision", crate::noo_v8::VISION)
+            || (self.sha256 == "74830595ed4276e9b897b3a38bb214f93fa58e684e1d1ccd3ee47241813e8be9"
+                && self.output_count().ok() == Some(22040)
+                && self.range("hidden_state").ok() == Some([2066, 18450]))
+    }
+    /// carrot's Springbock NOO v8: the graph returns its turn pass's plan
+    /// too, and `noo_v8` puts it into the ordinary outputs.
+    pub fn noo_v8(&self) -> bool {
+        self.navigation()
+            && self.parallax()
+            && self.has("noo_steer", 1)
+            && ((self.has("noo_plan", openpilot_parallax::noo::PLAN_FLOATS)
+                && self.has("noo_action", 4))
+                || (self.has("noo_lateral", 166) && self.has("noo_curb", 33)))
+    }
+    fn has(&self, name: &str, width: usize) -> bool {
+        self.range(name)
+            .is_ok_and(|[start, stop]| stop - start == width)
+    }
+    /// The floats of the extra inputs, which end every packed frame: the same
+    /// every frame, so the values are known before the first one or the model
+    /// is refused. Never zeros for want of a value: the outputs change with
+    /// them (`behavior_cond` 0 and 1 drive differently).
+    pub fn extra_floats(&self) -> Result<Vec<f32>, Error> {
+        let mut floats = Vec::new();
+        for name in self.extra_inputs.iter().collect::<BTreeSet<_>>() {
+            let shape = self
+                .input_shapes
+                .get(name)
+                .ok_or(Error::Contract("extra model input missing"))?;
+            let size = count(shape)?;
+            if size > MAX_EXTRA_FLOATS {
+                return Err(Error::Contract("extra model input size"));
+            }
+            let value = self
+                .extra_input_values
+                .get(name)
+                .copied()
+                .or_else(|| {
+                    EXTRA_INPUT_VALUES
+                        .iter()
+                        .find(|(known, _)| known == name)
+                        .map(|&(_, value)| value)
+                })
+                .filter(|value| value.is_finite())
+                .ok_or(Error::Contract("extra model input has no known value"))?;
+            floats.resize(floats.len() + size, value);
+        }
+        Ok(floats)
     }
     pub fn output_count(&self) -> Result<usize, Error> {
         count(
@@ -91,8 +160,13 @@ impl ModelSpec {
         if self.stateful() && version == Version::V2 && !crate::jetson_pick::supports_v2(self) {
             return Err(Error::Contract("stateful graph requires protocol 3"));
         }
+        let extra = self.extra_floats()?.len();
+        if extra > 0 && version == Version::V2 {
+            return Err(Error::Contract("extra model inputs require protocol 3"));
+        }
         if version == Version::V3 || self.stateful() {
             return Ok(12
+                + extra
                 + if self.navigation() {
                     NAVIGATION_FLOATS
                 } else {
@@ -129,6 +203,29 @@ impl ModelSpec {
         if !shape("traffic_convention", &[1, 2]) || !shape("action_t", &[1, 2]) {
             return Err(Error::Contract("model scalar inputs"));
         }
+        self.extra_floats()?;
+        let extra = |name: &str| self.extra_inputs.iter().any(|v| v == name);
+        if [
+            "new_img",
+            "desire",
+            "img",
+            "big_img",
+            "desire_pulse",
+            "features_buffer",
+            "traffic_convention",
+            "action_t",
+            "nav_map",
+            "navigation",
+        ]
+        .into_iter()
+        .any(extra)
+            || self
+                .extra_inputs
+                .iter()
+                .any(|name| self.output_shapes.contains_key(&format!("next_{name}")))
+        {
+            return Err(Error::Contract("extra model input names"));
+        }
         if self.stateful() {
             if !shape("new_img", &[2, 6, 128, 256])
                 || self
@@ -157,6 +254,7 @@ impl ModelSpec {
                         "navigation",
                     ]
                     .contains(&k.as_str())
+                        && !extra(k)
                 })
                 .collect::<Vec<_>>();
             if states.is_empty()
@@ -174,6 +272,7 @@ impl ModelSpec {
                 .input_shapes
                 .keys()
                 .map(String::as_str)
+                .filter(|name| !extra(name))
                 .collect::<BTreeSet<_>>();
             if names
                 != BTreeSet::from([
@@ -211,6 +310,26 @@ impl ModelSpec {
             .ok_or(Error::Contract("outputs missing"))?;
         if outputs.len() != 2 || outputs[0] != 1 || self.output_count()? > 65536 {
             return Err(Error::Contract("driving output shape"));
+        }
+        if self.output_slices.contains_key("parallax_vision")
+            && (!self.parallax()
+                || self.range("parallax_vision")? != [18452, 22040]
+                || self.range("hidden_state")? != [2066, 18450])
+        {
+            return Err(Error::Contract("invalid Parallax camera features"));
+        }
+        if [
+            "noo_steer",
+            "noo_curb",
+            "noo_lateral",
+            "noo_plan",
+            "noo_action",
+        ]
+        .iter()
+        .any(|name| self.output_slices.contains_key(*name))
+            && !self.noo_v8()
+        {
+            return Err(Error::Contract("incomplete NOO v8 output set"));
         }
         let mut ranges = self
             .output_slices
@@ -268,6 +387,35 @@ mod navigation_tests {
     use super::*;
 
     #[test]
+    fn v8_addons_need_the_whole_layout_and_matching_camera_rows() {
+        let mut spec = ModelSpec::parse(include_bytes!("../data/n16.json")).unwrap();
+        spec.output_shapes.insert("outputs".into(), vec![1, 22240]);
+        spec.output_slices.remove("map_features");
+        spec.output_slices.remove("navigation_features");
+        for (name, start, end) in [
+            ("pad", 18450, 18452),
+            ("parallax_vision", 18452, 22040),
+            ("noo_lateral", 22040, 22206),
+            ("noo_steer", 22206, 22207),
+            ("noo_curb", 22207, 22240),
+        ] {
+            spec.output_slices
+                .insert(name.into(), vec![Some(start), Some(end)]);
+        }
+        spec.validate().unwrap();
+        let mut noo = crate::noo_v8::NooV8::for_spec(&spec).unwrap().unwrap();
+        assert!(noo.apply(&mut [0.; 64], &Default::default()).is_err());
+        for name in ["noo_lateral", "noo_steer", "noo_curb", "parallax_vision"] {
+            let mut partial = spec.clone();
+            partial.output_slices.remove(name);
+            assert!(partial.validate().is_err());
+        }
+        spec.output_slices
+            .insert("hidden_state".into(), vec![Some(2066), Some(18449)]);
+        assert!(spec.validate().is_err());
+    }
+
+    #[test]
     fn carrot_n16_is_a_valid_navigation_graph_with_59_packed_floats() {
         let spec = ModelSpec::parse(include_bytes!("../data/n16.json")).unwrap();
         assert!(spec.stateful() && spec.navigation());
@@ -286,5 +434,72 @@ mod navigation_tests {
         assert!(wrong.validate().is_err());
         let legacy = ModelSpec::parse(LEGACY_JSON.as_bytes()).unwrap();
         assert!(!legacy.navigation());
+    }
+}
+
+#[cfg(test)]
+mod extra_input_tests {
+    use super::*;
+
+    /// comma's Behavior Conditioning Model (openpilot cb734f8b1) as the App
+    /// sends its spec.
+    const CONDITIONED: &[u8] = include_bytes!("../data/behavior_conditioning.json");
+
+    #[test]
+    fn the_conditioned_model_takes_its_value_as_the_last_packed_float() {
+        let spec = ModelSpec::parse(CONDITIONED).unwrap();
+        assert_eq!(spec.extra_floats().unwrap(), [1.]);
+        assert_eq!(spec.packed_count(Version::V3).unwrap(), 13);
+        assert!(spec.packed_count(Version::V2).is_err());
+        // The App's value is used, the built-in one only without it.
+        let mut other = spec.clone();
+        other.extra_input_values = BTreeMap::from([("behavior_cond".into(), 0.5)]);
+        assert_eq!(other.extra_floats().unwrap(), [0.5]);
+        other.extra_input_values.clear();
+        assert_eq!(other.extra_floats().unwrap(), [1.]);
+        assert!(other.validate().is_ok());
+    }
+
+    #[test]
+    fn an_extra_input_nobody_can_fill_is_refused() {
+        let spec = ModelSpec::parse(CONDITIONED).unwrap();
+        // A server from before extra inputs does not name it.
+        let mut unnamed = spec.clone();
+        unnamed.extra_inputs.clear();
+        assert!(unnamed.validate().is_err());
+        let mut nan = spec.clone();
+        nan.extra_input_values
+            .insert("behavior_cond".into(), f32::NAN);
+        assert!(nan.validate().is_err());
+        let mut big = spec.clone();
+        big.input_shapes.insert("behavior_cond".into(), vec![1, 65]);
+        assert!(big.validate().is_err());
+        let mut unknown = spec.clone();
+        unknown.input_shapes.insert("mood".into(), vec![1, 1]);
+        unknown.extra_inputs.push("mood".into());
+        assert!(unknown.validate().is_err());
+        unknown.extra_input_values.insert("mood".into(), 0.25);
+        assert_eq!(unknown.extra_floats().unwrap(), [1., 0.25]);
+        assert!(unknown.validate().is_ok());
+        // Neither the graph's state nor an input of ours can pass as one.
+        for name in ["state_feat_q", "desire", "traffic_convention"] {
+            let mut wrong = spec.clone();
+            wrong.extra_inputs.push(name.into());
+            wrong.extra_input_values.insert(name.into(), 1.);
+            assert!(wrong.validate().is_err(), "{name}");
+        }
+    }
+
+    #[test]
+    fn every_other_spec_is_written_as_before() {
+        let spec = ModelSpec::parse(include_bytes!("../data/n16.json")).unwrap();
+        let text = serde_json::to_string(&spec).unwrap();
+        assert!(!text.contains("extra_input"));
+        let mut named: serde_json::Value = serde_json::from_str(&text).unwrap();
+        named["extra_inputs"] = serde_json::json!([]);
+        assert_eq!(
+            ModelSpec::parse(&serde_json::to_vec(&named).unwrap()).unwrap(),
+            spec
+        );
     }
 }

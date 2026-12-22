@@ -1,5 +1,6 @@
 use crate::{
     centering::{Centering, Sample},
+    centering_strength::{Observation, Strength},
     config::Config,
     inputs::{Inputs, Pose},
     interface::ControlInterface,
@@ -37,6 +38,23 @@ fn curvature_seed(previous: f64, measured: f64, starting: bool) -> f64 {
     } else {
         previous
     }
+}
+
+// carrot `lateral_vehicle_parameters`: before the first lateral readiness,
+// unusable liveParameters give way to nominal ones without a
+// centerToFrontRatio, and 0 keeps the current geometry.
+fn geometry_ratio(input: &Inputs, lateral_ready: bool) -> f64 {
+    if lateral_ready || input.live.ready(input.startup.services.live) {
+        input.center_to_front_ratio
+    } else {
+        0.
+    }
+}
+
+// carrot `inhibit_faulted_controls`: a confirmed vehicle-controller fault
+// clears enabled with latActive and longActive (so cruise is cancelled too).
+fn enabled(input: &Inputs, reboot: bool) -> bool {
+    input.selfdrive.enabled && !input.vehicle_fault && !reboot
 }
 
 fn current_model(input: &Inputs) -> bool {
@@ -107,6 +125,8 @@ pub struct Command {
     pub longitudinal: bool,
     pub left: bool,
     pub right: bool,
+    /// Parallax's request is in this command.
+    pub parallax: bool,
     /// `carControl.assistantLaneSignalId` for a native voice indicator.
     pub assistant_id: String,
     pub accel: f32,
@@ -139,6 +159,10 @@ pub struct Controls {
     pub lat_err_frames: u32,
     /// LanelessCentering's state (see `centering.rs`).
     pub centering: Centering,
+    /// LanelessCenteringAuto: the strength learnt on this car (see
+    /// `centering_strength.rs`), and a new value for runtime.rs to store.
+    pub centering_strength: Strength,
+    pub centering_learnt: Option<i32>,
     /// JetlinkLaneChangeBoost's state (see `lane_change_boost.rs`).
     pub lane_change_boost: crate::lane_change_boost::LaneChangeBoost,
     /// PocketLaneHold's state (see `pocket_hold.rs`).
@@ -201,6 +225,8 @@ impl Controls {
             lane_lines: false,
             lat_err_frames: 0,
             centering: Centering::default(),
+            centering_strength: Strength::default(),
+            centering_learnt: None,
             lane_change_boost: crate::lane_change_boost::LaneChangeBoost::default(),
             pocket_hold: crate::pocket_hold::PocketHold::default(),
             turn_speed,
@@ -232,7 +258,8 @@ impl Controls {
             params.float("SteerRatioRate")?,
             params.float("CustomSR")?,
         );
-        self.vm.update_geometry(input.center_to_front_ratio);
+        let center_to_front = geometry_ratio(input, lateral_ready);
+        self.vm.update_geometry(center_to_front);
         self.vm.update(maximum(live.stiffness, 0.1), ratio);
         let angle = (cs.steer_angle - live.offset).to_radians();
         self.curvature = -self.vm.curvature(angle, cs.speed, live.roll)?;
@@ -274,7 +301,10 @@ impl Controls {
         let starting = lateral && !self.lateral_started;
         self.desired = curvature_seed(self.desired, self.curvature, starting);
         self.lateral_started |= lateral;
-        if !longitudinal {
+        // joongyu01 controlsd.py: LoC runs as off under a held paddle
+        // (carState.paddlePause); CC.longActive itself is unchanged.
+        let loc_active = crate::longitudinal::active(longitudinal, cs);
+        if !loc_active {
             self.longitudinal.reset();
         }
         let limits = self.interface.identity.accel_limits(
@@ -282,9 +312,10 @@ impl Controls {
             cs.speed,
             cs.cruise * (1. / 3.6),
         )?;
+        let parallax = crate::parallax::candidate(input, loc_active, params)?;
         let [accel, target, jerk] =
             self.longitudinal
-                .update(&self.config, params, longitudinal, input, limits)?;
+                .update(&self.config, params, loc_active, input, parallax, limits)?;
         let finite_target = input.model.desired_curvature.is_finite();
         let model_current = current_model(input);
         let service = input.startup.services.lane;
@@ -296,6 +327,10 @@ impl Controls {
         // (aim, smoothing time constant applied to it)
         let (aim, filter) = if !lateral || !finite_target {
             (self.curvature, None)
+        } else if let Some(request) = parallax.filter(|request| request.steers()) {
+            // Parallax steers in place of the model and of every correction
+            // of the model's curvature; the limits below still apply.
+            (request.curvature, None)
         } else if lane_ready && (meb || requested) {
             let (delay, tau) = lane_timing(
                 params.float("LatSmoothSec")?,
@@ -329,8 +364,17 @@ impl Controls {
                 && !cs.steering_pressed
                 && atc_idle
                 && keeping_lane(&model.desire);
+            let setting = params.integer("LanelessCentering")?.max(0);
+            let auto = setting > 0 && params.integer("LanelessCenteringAuto")? > 0;
+            let strength = if auto {
+                self.centering_strength
+                    .apply(setting, params.integer("LanelessCenteringLearned")?)
+            } else {
+                f64::from(setting) * 0.01
+            };
             let correction = self.centering.update(&Sample {
-                strength: f64::from(params.integer("LanelessCentering")?) * 0.01,
+                strength,
+                limit: f64::from(setting) * 0.01,
                 allowed: lane_keeping,
                 speed: cs.speed,
                 model_curvature: model.desired_curvature,
@@ -342,6 +386,17 @@ impl Controls {
                 path_x: &model.path_x,
                 path_y: &model.path_y,
             });
+            if auto {
+                let square = cs.speed.powi(2);
+                let learnt = self.centering_strength.learn(&Observation {
+                    clear: self.centering.clear,
+                    strength,
+                    accel: self.centering.accel,
+                    commanded: self.desired * square,
+                    driven: self.curvature * square,
+                });
+                self.centering_learnt = learnt.or(self.centering_learnt);
+            }
             let boost = self
                 .lane_change_boost
                 .update(&crate::lane_change_boost::Sample {
@@ -393,8 +448,10 @@ impl Controls {
             Some(tau) => smooth(aim, self.desired, tau),
             None => aim,
         };
-        if !lateral || requested || meb || !model_current {
+        let parallax_steers = lateral && parallax.is_some_and(|request| request.steers());
+        if !lateral || requested || meb || !model_current || parallax_steers {
             self.centering = Centering::default();
+            self.centering_strength.pause();
             self.lane_change_boost = crate::lane_change_boost::LaneChangeBoost::default();
             self.pocket_hold = crate::pocket_hold::PocketHold::default();
         }
@@ -440,11 +497,13 @@ impl Controls {
         )?;
         let (left, right, assistant_id) = lane_signals(input, lateral, impact_reboot);
         let mut command = Command {
-            enabled: input.selfdrive.enabled && !impact_reboot,
+            enabled: enabled(input, impact_reboot),
             lateral,
             longitudinal,
             left,
             right,
+            parallax: parallax
+                .is_some_and(|r| !r.decel_only() || self.longitudinal.parallax_trim > 0.),
             assistant_id: assistant_id.to_owned(),
             accel: accel as f32,
             target: target as f32,
@@ -462,7 +521,9 @@ impl Controls {
 
 #[cfg(test)]
 mod tests {
-    use super::{curvature_seed, keeping_lane, lane_signals, lane_timing, Inputs};
+    use super::{
+        curvature_seed, enabled, geometry_ratio, keeping_lane, lane_signals, lane_timing, Inputs,
+    };
     use openpilot_control_policy::{drive::clip_curvature, math::smooth};
 
     #[test]
@@ -473,7 +534,8 @@ mod tests {
             assert_eq!(seed, actual);
             let request = smooth(0.02, seed, 0.1);
             let (next, limited) = clip_curvature(20., seed, request, 0.).unwrap();
-            assert!(limited);
+            // carrot clip_curvature: the jerk rate limit alone is not `limited`.
+            assert!(!limited);
             assert!(next > actual && next < request);
             assert_eq!(curvature_seed(next, actual, false), next);
             assert_eq!(curvature_seed(next, actual, true), actual);
@@ -555,6 +617,39 @@ mod tests {
         input.vehicle_fault = false;
         input.model.desired_curvature = f64::NAN;
         assert_eq!(lane_signals(&input, true, false), off);
+    }
+
+    #[test]
+    fn a_vehicle_fault_clears_enabled_too() {
+        let mut input = Inputs::default();
+        input.selfdrive.enabled = true;
+        assert!(enabled(&input, false));
+        assert!(!enabled(&input, true));
+        input.vehicle_fault = true;
+        assert!(!enabled(&input, false));
+    }
+
+    #[test]
+    fn the_live_ratio_waits_for_usable_parameters_until_lateral_is_ready() {
+        use openpilot_control_policy::lateral_readiness::Service;
+
+        let mut input = Inputs::default();
+        input.center_to_front_ratio = 0.45;
+        assert_eq!(geometry_ratio(&input, false), 0.);
+        assert_eq!(geometry_ratio(&input, true), 0.45);
+        input.startup.services.live = Service {
+            seen: true,
+            checks: true,
+            ..Service::default()
+        };
+        input.live.valid = true;
+        input.live.sensor_valid = true;
+        input.live.posenet_valid = true;
+        input.live.ratio = 15.;
+        input.live.stiffness = 1.;
+        assert_eq!(geometry_ratio(&input, false), 0.45);
+        input.live.valid = false;
+        assert_eq!(geometry_ratio(&input, false), 0.);
     }
 
     #[test]

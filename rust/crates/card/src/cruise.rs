@@ -3,6 +3,8 @@ mod assistant_speed;
 mod buttons;
 mod integer;
 mod number;
+mod paddle;
+mod parallax_auto;
 mod pedals;
 mod state;
 pub mod toyota_pcm;
@@ -32,6 +34,10 @@ pub struct CruiseCarrot {
     assistant_speed: assistant_speed::AssistantSpeed,
     assistant_speed_valid: bool,
     long_active: bool,
+    parallax_mode: i32,
+    parallax_curves: bool,
+    parallax_auto: parallax_auto::Auto,
+    parallax_state: u8,
     writes: Vec<(String, Vec<u8>)>,
     prints: Vec<String>,
 }
@@ -59,6 +65,10 @@ impl CruiseCarrot {
             assistant_speed: assistant_speed::AssistantSpeed::new(started),
             assistant_speed_valid: false,
             long_active: false,
+            parallax_mode: 0,
+            parallax_curves: false,
+            parallax_auto: Default::default(),
+            parallax_state: 0,
             writes: Vec::new(),
             prints: Vec::new(),
         })
@@ -108,6 +118,7 @@ impl CruiseCarrot {
         self.s.apply_model_speed = self.float("ApplyModelSpeed")? * 0.01;
         self.s.auto_speed_upto_road_speed_limit = self.float("AutoSpeedUptoRoadSpeedLimit")? * 0.01;
         self.s.auto_road_speed_adjust = self.float("AutoRoadSpeedAdjust")? * 0.01;
+        self.s.auto_road_speed_on_engage = self.params.get_bool("AutoRoadSpeedOnEngage")?;
         let lane = f64::from(self.int("UseLaneLineSpeed")?) * unit;
         if self.s.use_lane_line_speed != lane {
             self.s.use_lane_line_speed_apply = lane;
@@ -121,6 +132,16 @@ impl CruiseCarrot {
         self.s._cruise_button_mode = self.int("CruiseButtonMode")?;
         self.s._cancel_button_mode = self.int("CancelButtonMode")?;
         self.s._lfa_button_mode = self.int("LfaButtonMode")?;
+        let mode = self.int("CarrotCruiseMode").unwrap_or(0);
+        if (mode == 3) != (self.parallax_mode == 3) {
+            self.parallax_auto = Default::default();
+            self.s.carrot_cruise_active = false;
+        }
+        self.parallax_mode = mode;
+        if mode == 3 && self.s._lfa_button_mode != 2 {
+            self.parallax_auto = Default::default();
+        }
+        self.parallax_curves = mode == 3 && matches!(self.int("TurnSpeedControlMode"), Ok(1 | 2));
         self.s.disengage_on_accelerator = self.params.get_bool("DisengageOnAccelerator")?;
         self.s.auto_road_speed_limit_offset = self.int("AutoRoadSpeedLimitOffset")?;
         self.s.auto_navi_speed_safety_factor = self.float("AutoNaviSpeedSafetyFactor")? * 0.01;
@@ -153,6 +174,10 @@ impl CruiseCarrot {
         self.add_log("");
         self.update_params(is_metric)?;
         self.s.frame += 1;
+        self.update_cluster_limit(
+            f64::from(cs.get_cluster_speed_limit()),
+            f64::from(cs.get_v_ego()),
+        );
         if cs.get_gear_shifter()? != car_state::GearShifter::Drive {
             self.s.auto_cruise_control_cancel_timer = 2000;
         } else {
@@ -167,7 +192,14 @@ impl CruiseCarrot {
         self.assistant_speed_valid =
             control.valid && control.alive && (0. ..0.35).contains(&(now - control.receive_time));
         self.long_active = cc.get_long_active();
+        // joongyu01 `_paddle_highway`: paddle stop requests are for city
+        // lights. card does not subscribe to its own carState, so the stock
+        // HDA road class comes from the state being built.
+        self.s.paddle_highway =
+            paddle::motorway(sm, now, cs.get_can_valid() && cs.get_navi_motorway())?;
         self.update_inputs(sm, now)?;
+        // joongyu01 bc8ab1bf6: 0 = unknown, auto_speed_up keeps carrot's value.
+        self.s.speed_up_limit = self.live_road_limit(cs);
         self.s.v_cruise_kph_last = self.s.v_cruise_kph;
         self.s.is_metric = is_metric;
         self.s._cancel_timer = (self.s._cancel_timer - 1).max(0);
@@ -268,6 +300,16 @@ impl CruiseCarrot {
         }
         self.s.cruise_state_available_last = cruise.get_available();
         self.s.enabled_last = cc.get_enabled();
+        self.remember_engaged_speed(cc.get_enabled());
+        self.parallax_state = if self.parallax_mode == 3 {
+            let blocked = self.s._soft_hold_active != 0
+                || self.s._cruise_cancel_state
+                || self.s._activate_cruise < 0;
+            self.parallax_auto
+                .state(cs, sm, now, self.parallax_curves, blocked)
+        } else {
+            0
+        };
         let gap = self.int("LongitudinalPersonality").ok().map(|p| p + 1);
         self.assistant_speed
             .finish(now, self.s.v_cruise_kph.value, gap);
@@ -288,6 +330,8 @@ impl CruiseCarrot {
             && cm.get_desired_speed() <= 250
         {
             self.s.n_road_limit_speed = f64::from(cm.get_n_road_limit_speed());
+            self.s.road_limit_live =
+                buttons::road_limit_live(cm.get_active_carrot(), cm.get_external_route_active());
             self.s.desired_speed = f64::from(cm.get_desired_speed());
             self.s.carrot_cmd_index = cm.get_carrot_cmd_index();
             self.s.carrot_cmd = cm
@@ -302,6 +346,7 @@ impl CruiseCarrot {
                 .to_owned();
         } else {
             self.s.n_road_limit_speed = 0.;
+            self.s.road_limit_live = false;
             self.s.desired_speed = 250.;
             self.s.carrot_cmd.clear();
             self.s.carrot_arg.clear();
@@ -374,7 +419,11 @@ impl CruiseCarrot {
                 .to_f32()
                 .ok_or(Error::Numeric)?,
         );
+        cs.set_parallax_auto_state(self.parallax_state);
         cs.set_carrot_cruise(i16::from(self.s.carrot_cruise_active));
+        // joongyu01 card.py: the planner keeps its paddle-stop latch
+        // (PaddleSignalPriority) only while card still owns the stop.
+        cs.set_paddle_stop_active(self.s._paddle_decel_active || self.s._paddle_resume_kph > 0.);
         Ok(())
     }
 }

@@ -20,7 +20,7 @@ separate work.
 > [!NOTE]
 > This is the canonical English user guide maintained with the `carrot-wip` code. When user-visible behavior changes, update this document together with the related code and tests.
 
-This page explains all **23 speed and deceleration settings** in the current code: event targets, deceleration distance, stock-navigation CAN, road-limit adjustment, speed bumps, curve/route/model speed, and traffic-light stop adjustment.
+This page explains the **speed and deceleration settings** in the current code: event targets, deceleration distance, stock-navigation CAN, road-limit adjustment, speed bumps, curve/route/model speed, and traffic-light stop adjustment.
 
 Change them in **Carrot Web → Settings → Driving control → Speed and deceleration**.
 
@@ -64,9 +64,7 @@ If raising one value produces no change, another source may already be lower. Ch
 
 | Parameter | Catalog default | Initial Params value |
 |---|---:|---:|
-| `AutoCurveSpeedFactor` | 100 | 120 |
 | `AutoNaviSpeedCtrlEnd` | 6 | 7 |
-| `MapTurnSpeedFactor` | 100 | 90 |
 | `AutoRoadSpeedAdjust` | 0 | 50 |
 
 Record the value currently shown on the device before changing anything.
@@ -74,7 +72,7 @@ Record the value currently shown on the device before changing anything.
 <a id="speed-camera"></a>
 ## 1. Speed cameras
 
-The related settings are `AutoNaviSpeedCtrlMode`, `AutoNaviSpeedCtrlEnd`, `AutoNaviRearCameraHoldDistance`, `AutoNaviSpeedDecelRate`, `AutoNaviSpeedSafetyFactor`, `AutoNaviCountDownMode`, `VehicleNaviCanControl`, `VehicleNaviSchoolZoneControl`, `VehicleNaviDecelCancel`(`VehicleNaviDecelCancelBox`, `VehicleNaviDecelCancelMobileZone`, `VehicleNaviDecelCancelBump`, `VehicleNaviDecelCancelUnknown`, `VehicleNaviDecelCancelEarlyWarning`), `VehicleNaviSectionAvgControl`, `VehicleSpeedCameraControlMode`, and `VehicleSpeedCameraDistanceTime`.
+The related settings are `AutoNaviSpeedCtrlMode`, `AutoNaviSpeedCtrlEnd`, `VehicleNaviSpeedCtrlEnd`, `AutoNaviRearCameraHoldDistance`, `AutoNaviSpeedDecelRate`, `AutoNaviSpeedSafetyFactor`, `GpsSpeedCalib`, `AutoNaviCountDownMode`, `VehicleNaviCanControl`, `VehicleNaviSchoolZoneControl`, `VehicleNaviDecelCancel`(`VehicleNaviDecelCancelBox`, `VehicleNaviDecelCancelMobileZone`, `VehicleNaviDecelCancelBump`, `VehicleNaviDecelCancelUnknown`, `VehicleNaviDecelCancelEarlyWarning`), `VehicleNaviSectionAvgControl`, `VehicleSpeedCameraControlMode`, and `VehicleSpeedCameraDistanceTime`.
 
 ### `AutoNaviSpeedCtrlMode`
 
@@ -89,9 +87,9 @@ The event type, limit, and distance must all be valid. An average-speed zone ret
 
 ### Stock-navigation CAN control
 
-When external navigation is connected, deceleration and countdowns use external navigation only. Stock cameras, bumps, sections, 30 km/h zone caps, and stock-navigation speed displays are excluded even if external navigation has no current guidance or enforcement item. After disconnection or receive timeout is detected, stock navigation becomes available again according to its settings.
+Active external safety alerts take priority. Once an external camera and any rear-camera hold have cleared, an eligible stock camera uses the stock completion time even while the app continues route guidance. A new external camera uses the external time again.
 
-`VehicleNaviCanControl` selects when exact camera and speed-bump distances from stock navigation are used on supported Hyundai/Kia CAN-FD vehicles. The modes below apply only without an external navigation connection. Always apply in mode `1` means independent of stock route guidance.
+`VehicleNaviCanControl` selects when exact camera and speed-bump distances from stock navigation are used on supported Hyundai/Kia CAN-FD vehicles. Always apply in mode `1` means independent of stock route guidance.
 
 The Kia EV4 uses stock-navigation camera and speed-bump distances and route information. Section average-speed integration is undergoing validation. Route-dependent modes require valid current-route information, and empty EV4 route messages do not extend its freshness period.
 
@@ -142,9 +140,9 @@ Per-kind toggles (in the setting's detail screen, on by default so turning on th
 
 ### `VehicleNaviSectionAvgControl`
 
-When enabled, a stock-navigation section (vehicle average-speed signal present) still stays capped at the section limit × `AutoNaviSpeedSafetyFactor` (for example 117 in a 110 section at 107%). While engaged and with the cruise set speed above that cap, one press of cruise `+` or a gas tap unlocks the section. Up to the set speed is then allowed only while the average since entering the section stays at or below the section limit. Only time banked by driving slower (for example in congestion) can be spent; without it, or once it is spent, the cap applies. The bank uses the vehicle-speed (vEgo) odometer scaled to true distance (×1.015; vEgo reads about 0.6 % below GPS), and the allowance is passed back through the safety factor and the cluster/actual speed ratio so the car actually drives at it. Without banked time the cap is the same section limit × `AutoNaviSpeedSafetyFactor` as when locked, so if that is above the limit in true speed (for example 107 %), the average can exceed the limit by that much. The unlocking input does not raise the set speed (neither `+1` nor the gas-tap `+10`). A long press of cruise `-` locks the section again without changing the set speed (while unlocked, a long `-` does not do its −10 step; a short press still lowers the set speed as usual). Leaving the section resets it.
+When enabled, the section limit multiplied by `AutoNaviSpeedSafetyFactor` is the target average speed. The controller converts between vehicle and cluster speed using the measured speed ratio. Time gained by driving below the target can automatically be used up to the cruise set speed. The section cap applies again when the time runs out, and leaving the section resets the calculation.
 
-Once unlocked, no virtual camera distance is used inside the section, and the end camera decelerates to the spot limit after its preview about 2 km ahead. The average uses the vehicle odometer (`vEgo`) with no margin. In a recorded drive the navigation-displayed average was 2–3 km/h higher than this calculation, so adjust the cruise set speed yourself if needed. The section start is taken when the average-speed signal appears; experimental.
+Cruise and accelerator inputs retain their normal behavior. Normal point-camera deceleration also applies at the start, at an intermediate camera and near the end of a confirmed section.
 
 ### `VehicleSpeedCameraControlMode`
 
@@ -189,9 +187,23 @@ External disconnection, off-route status, a new navigation session, a traveled-d
 
 This does not guarantee speedometer error or any legal tolerance. A wrong input limit produces a wrong target.
 
-### `AutoNaviSpeedCtrlEnd`
+### `GpsSpeedCalib`
 
-This is not time spent decelerating after an event. It creates a distance margin at the target speed:
+GPS true speed calibration. Off by default. It learns the difference between the wheel-measured vehicle speed and the GPS speed to find the true speed. Learning continues on every drive whether this setting is on or off; the setting only decides whether the learned value is used.
+
+When on, the C4 driving screen shows the true speed in small digits under the current speed, and until learning is done a `속도 보정 중 N%` (calibrating) badge appears at the top right. Speed-camera and section slowdowns aim at the true speed, so the speed when passing a camera rises (for example about 6%; with `AutoNaviSpeedSafetyFactor` at 105% the true speed is 105% of the limit). Cruise, curve and speed-bump targets do not change, and slowdowns stay as before until learning is done. With `VehicleNaviSectionAvgControl` on, the stock-navigation section target is left to that setting and not changed.
+
+It learns only with good GPS reception (accuracy within 5 m), at 36 km/h or faster, while driving steady (within ±0.3 m/s²), straight (steering within 5°) and flat (grade within 2%). A value appears from 300 samples (about 5 minutes of steady highway driving); it is saved every minute and all drives add up. After a tire or tire-pressure change it moves to the new value after about 6 hours of driving.
+
+Check the learning state and the error in Carrot Web's Calibration Status dialog. This has not been verified on the road yet; after turning it on, check the speed at the next cameras yourself.
+
+### `AutoNaviSpeedCtrlEnd` and `VehicleNaviSpeedCtrlEnd`
+
+External camera alerts use `AutoNaviSpeedCtrlEnd`. Stock navigation (vNAVI) cameras use `VehicleNaviSpeedCtrlEnd`. Both allow 3–20 seconds in one-second steps. Speed bumps, curves and virtual camera distance have separate settings.
+
+At the first startup after updating, a missing stock setting inherits the previous valid completion time once. The two values then change independently. A fresh installation initializes both to 7 seconds. The external catalog default remains 6 seconds.
+
+The completion time sets a distance margin at the target speed.
 
     completion margin = target speed (m/s) × completion time (s)
 
@@ -225,7 +237,7 @@ If slowing begins too late, lower this value one step. If it begins too early, r
 | `1` | Turn points and speed events, excluding bumps |
 | `2` | Turn points, speed events, and bumps |
 
-The countdown uses only external-navigation distances while connected, and stock-navigation distances otherwise. Changing the connection state resets the previous countdown. It estimates seconds from distance and current speed and does not alter the deceleration calculation.
+When no external safety alert applies and stock CAN navigation is enabled, the countdown can also use valid stock distances. Changing the connection state resets the previous countdown. It estimates seconds from distance and current speed and does not alter the deceleration calculation.
 
 Recommended tuning order: validate event data, set the target with `SafetyFactor`, set the completion position with `CtrlEnd`, and finally tune the approach curve with `DecelRate`.
 
@@ -270,6 +282,19 @@ At 50%, a current set speed of 100 and new limit of 60 produces 80 km/h. This 1�
 
 For `-1`, a non-negative offset selects limit + offset; a negative offset selects limit × camera safety factor. Immediate synchronization is especially sensitive to incorrect road-limit input.
 
+### `AutoRoadSpeedOnEngage`
+
+Starts cruise at the road speed limit when it engages. Off by default.
+
+- The first RES/+ engage of a drive starts at the limit when the set speed would be below it.
+- Later RES/+ engages return to the previous set speed, with or without this setting.
+- Engaging with SET/- starts at the limit instead of the current speed.
+- After engaging, the limit is not followed; `AutoRoadSpeedAdjust` decides what happens when the limit changes.
+
+The limit comes first from the navigation app, an external route or the car. Without one, the road-limit sign shown on the cluster is used, and the last sign is kept for 150 m of travel after it disappears. The cluster sign is read only on Hyundai-group CAN-FD cars whose cluster sends it. With no known limit, engaging starts at the current or previous speed, as when the setting is off.
+
+The cluster sign also caps the `ApplyModelSpeed` model speed-up (limit × 1.1), with or without this setting: a live limit first, else the cluster sign, else the last limit received.
+
 <a id="speed-bump"></a>
 ## 3. Speed bumps
 
@@ -306,7 +331,7 @@ There are three distinct sources:
 
 Automatic turn control (ATC) handles a **U-turn** and **arrival** separately. openpilot cannot steer a U-turn, so the driver turns: ATC chimes the turn sound once 150 m before it and slows only to the turn speed (`AutoTurnControlSpeedTurn`); the original slowed to 1 km/h, a crawl in the middle of the lane. Arrival does not slow the car: the destination may be mid-lane or inside a car park, so the navigation announces it and the driver decides where to stop.
 
-**Corner exit:** once the wheel unwinds more than 20 % from a corner's peak of at least 45°, the curve limits (vision curve speed, route turn speed, ATC turn speed) no longer ask for less than the current speed. They read the curve still ahead, so the car kept braking past the apex, was slowest at the exit and re-accelerated late enough for a following car to close in. They still cap the acceleration as they rise; winding the wheel again (a tightening corner) or straightening below 15° returns to normal.
+**Corner exit:** once the wheel unwinds more than 20 % from a corner's peak of at least 45°, or the model path's curvature falls below 80 % of the corner's peak while 1–3 s ahead it stays at most 60 % of now (the exit of an ordinary curve the wheel never turns 45° through), the curve limits (vision curve speed, route turn speed, ATC turn speed) no longer ask for less than the current speed. They read the curve still ahead, so the car kept braking past the apex, was slowest at the exit and re-accelerated late enough for a following car to close in. They still cap the acceleration as they rise; winding the wheel again (a tightening corner) or straightening below 15° returns to normal. On the model-path side, curvature ahead above 90 % of now (a tightening corner, the other half of an S-bend) or lateral acceleration below 0.5 m/s² returns to normal.
 
 **Accelerator before a turn:** pressing the accelerator under a curve limit keeps that speed as a floor. Within 150 m of a navigation left, right or U-turn the floor, once the pedal is released, follows the curve limit down at no more than 1.3 times it and does not rise again for that limit. While the pedal is pressed it is not limited. Forks and curves away from a turn are unchanged.
 
@@ -343,18 +368,23 @@ It is not an automatically safe minimum either; the driver still checks followin
 | `0` | Off | Off |
 | `1` | On | Off |
 | `2` | On | Near the turn point |
-| `3` | Off | Always included as a candidate |
+| `3` | On | Always included as a candidate |
+| `4` | Off | Always included as a candidate |
 
-In mode 2, route-turn speed enters only when turn distance is roughly between -500 m and +500 m. Mode 3 can cause unexpected slowing when route data is inaccurate.
+In mode 2, route-turn speed enters only when turn distance is roughly between -500 m and +500 m, so a sharp curve without a turn instruction is braked by vision alone. Mode 3 uses vision and the route together all the time (the former mode 3 dropped vision and used the route alone; that is now mode 4). Modes 3 and 4 always include the route speed, which can cause unexpected slowing when route data is inaccurate.
 
 > [!IMPORTANT]
 > Mode `0` does not disable every model-derived speed function. `ApplyModelSpeed` changes cruise set speed separately.
 
-Route-based deceleration uses the actual path up to 300m ahead of the current position projected onto the route. A first map segment longer than 300m is clipped within that horizon; the following segment is not extended backwards. This route-clipping correction does not change the curve-speed floor, ATC target or accelerator-override settings.
-
-The route speed comes from the curvature of that path resampled every 2m with its heading smoothed over about 6m, so a sharp vertex of the route line is treated as the arc a car actually drives. Each point allows `√(1.8m/s² ÷ curvature)`, and the limit at the current position lets the car reach it after about 2 seconds of response at the `AutoNaviSpeedDecelRate` deceleration (the planner brakes only once the ceiling falls below the speed, so it trails the ramp). For example, a 560m-radius curve allows about 114km/h and a 10m-radius intersection turn about 15km/h.
-
 ### `MapTurnSpeedFactor`
+
+Route-turn braking uses the remaining distance and the difference between current and target speed. Large speed reductions allow up to two extra seconds beyond the original two seconds. This extra lead tapers near the bend to keep the low-speed hold from extending upstream. The allowance drops to zero at the target speed. It no longer copies a low speed from a fixed five-second lookahead, and there is no separate time setting. This calculation applies only to route-turn candidates, not camera, bump or stock CAN curve calculations.
+
+Compact sharp turns also use a shorter geometry window to avoid flattening them into broad curves. For route turns, holding the accelerator overrides the limit; releasing it resumes the current route ceiling. Road-limit, camera and bump pedal-override policies remain unchanged.
+
+Small isolated kinks are checked against heading changes over a wider section to reduce excessive slowing. Sustained curves, S-bends and U-turns are distinguished separately; this cannot identify every map error. Braking uses the remaining distance to the curve and `AutoNaviSpeedDecelRate`, with a speed-dependent forward horizon bounded to 300–800 m.
+
+Once the curve is behind the vehicle on a straight, its old limit is not retained. With no further curve or other slowing constraint, the vehicle can accelerate toward the set speed through the existing longitudinal controller.
 
     route-turn candidate = route speed × factor / 100
 
@@ -396,6 +426,19 @@ This uses the model's predicted path end and future speed changes, together with
 
 Detection is disabled or limited in high-speed driving mode (`MyDrivingMode=4`), above roughly 20 degrees of steering angle, when the model lacks stop-path confidence, during selected strong-deceleration conditions, or when a lead is ahead of the stop target.
 
+<a id="model-v-signal-decel"></a>
+
+### Model Speed Deceleration Assist (Trial) `ModelVSignalDecel`
+
+**For closed-course trials on any vehicle with openpilot longitudinal control.** Stock cruise alone and passive mode do not support this feature. Valid forward signal tracking and camera calibration are required. Existing Tesla traffic stop control and its warnings take priority. Under Driving → Speed & Decel → Traffic Light, select Signal Assistance Mode 2 and traffic light detection 1 or 2, then enable the separate switch. It defaults to off and remembers your choice across drives and restarts. It cannot detect the boundary of a closed course, so switch it off before entering public roads. Backups and profiles exclude this switch.
+
+- In D with normal ACC at 25 to under 82 km/h, a forward red light, a bend and predicted slowing must coincide for at least 0.5 seconds. Relative to its current speed estimate, the model must predict a drop of at least 4 km/h at three seconds and 8 km/h at five seconds.
+- A bend requires a predicted path endpoint at least 5 m off center or an absolute yaw rate above 1.5 degrees per second. The trial cannot start on a straight approach. A steering angle of 50 degrees or more in either direction or a lead within 50 m prevents assistance.
+- The acceleration cap moves toward −0.5 m/s² at 0.25 m/s² per second. The extra reduction is limited to 0.5 m/s² below the original target. Stronger braking, the cruise setting and stop or departure decisions are preserved.
+- Assistance ends after at most three seconds, or earlier on pedal input, turn indication, lost red evidence, conflicting green or normal red-light preparation. A green observation at least ten seconds after release is required before a new red approach can qualify.
+
+A red light for another lane can trigger unwanted slowing, or the system may miss a light. Normal control may accelerate again after release. Brake whenever needed without waiting for assistance.
+
 ### `TrafficStopDistanceAdjust`
 
 The stored value is divided by 100 and added to the stop-obstacle position in meters:
@@ -420,6 +463,7 @@ Adjust by 100 (1 m) at a time under comparable no-lead signal stops, because the
 | Slowing starts too late for a camera | Event distance → lower `DecelRate` → raise `CtrlEnd` |
 | Camera target is unexpected | Received limit, `SafetyFactor`, other lower candidates |
 | No response to a changed road limit | Valid limit, auto-increase setting, adjust dependency |
+| Cruise starts at the road limit when engaged | `AutoRoadSpeedOnEngage` |
 | No speed-bump slowing | Mode 2+, event type, road category |
 | Curve slowing on a straight road | Which of vision, route, or model selected the minimum |
 | Slowing with turn mode 0 | Future-model speed, applied-model speed, separate ATC |

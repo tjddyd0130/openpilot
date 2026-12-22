@@ -3,6 +3,7 @@ use super::{
     turn::turn_mapping,
     CarrotServ, TickInput,
 };
+use crate::speed_calib::camera_target_kph;
 use serde::Serialize;
 
 #[derive(Clone, Debug, Serialize)]
@@ -42,9 +43,12 @@ impl CarrotServ {
         };
         self.gps.bearing = self.update_gps(&input.gps, (v_ego, input.now));
         self.nav.speed_distance = (self.nav.speed_distance - delta).max(-1000.);
-        if self.settings.control_mode <= 0
-            || (self.nav.speed_type == 22 && self.settings.control_mode < 2)
-            || (self.nav.speed_type == 7 && self.settings.control_mode < 3)
+        // Waze (100/101) keeps its own alert lifetime outside the Carrot SDI
+        // mode (carrot_serv `_external_sdi_active`).
+        if !matches!(self.nav.speed_type, 100 | 101)
+            && (self.settings.control_mode <= 0
+                || (self.nav.speed_type == 22 && self.settings.control_mode < 2)
+                || (self.nav.speed_type == 7 && self.settings.control_mode < 3))
         {
             self.disabled_safety = self.safety_identity();
             self.nav.speed_type = -1;
@@ -107,6 +111,7 @@ impl CarrotServ {
             self.nav.goal_distance = 0.;
         }
         let mut debug_text = String::new();
+        let mapbox_active = !route_connected && input.nav_instruction.is_some();
         if !route_connected {
             // c5bbdfd8f: Mapbox has no next-TBT field. Never keep an old
             // external turn, or a Mapbox turn once its instruction is stale.
@@ -151,7 +156,16 @@ impl CarrotServ {
                 );
             }
         }
+        self.apply_vehicle_tbt(car, delta, input.now, mapbox_active);
         let (rear_speed, rear_remaining) = self.rear_camera(car, delta);
+        // GpsSpeedCalib: camera and section targets mean true speed (not
+        // cruise, curve or bump targets).
+        let (k, clu_ratio) = (
+            self.settings.gps_speed_ratio,
+            car.map_or(0., |c| c.v_clu_ratio),
+        );
+        let camera_target = |kph: f64| camera_target_kph(kph, k, clu_ratio);
+        let rear_speed = camera_target(rear_speed);
         if self.nav.speed_type < 0
             || (!matches!(self.nav.speed_type, 100 | 101) && self.nav.speed_distance <= 0.)
             || (matches!(self.nav.speed_type, 100 | 101) && self.nav.speed_distance < -250.)
@@ -169,10 +183,7 @@ impl CarrotServ {
             self.nav.next_turn_info = -1;
         }
         let mut sdi_speed = 250.;
-        let legacy = self.speed.external_active
-            && self.nav.speed_limit > 0.
-            && (self.nav.speed_distance > 0. || matches!(self.nav.speed_type, 100 | 101))
-            && self.nav.active_carrot > 0
+        let legacy = self.external_sdi()
             && (self.nav.speed_type != 22 || self.bump_active(self.nav.speed_distance));
         if legacy {
             let safe_sec = if self.nav.speed_type == 22 {
@@ -180,16 +191,21 @@ impl CarrotServ {
             } else {
                 self.settings.control_end
             };
+            let sdi_limit = if self.nav.speed_type == 22 {
+                self.nav.speed_limit
+            } else {
+                camera_target(self.nav.speed_limit)
+            };
             sdi_speed = 250_f64.min(current_speed(
                 self.nav.speed_distance,
-                (self.nav.speed_limit, safe_sec),
+                (sdi_limit, safe_sec),
                 self.settings.deceleration,
             ));
             self.nav.active_carrot = if self.nav.speed_type == 22 { 5 } else { 3 };
             if self.nav.speed_type == 4
                 || (matches!(self.nav.speed_type, 100 | 101) && self.nav.speed_distance <= 0.)
             {
-                sdi_speed = self.nav.speed_limit;
+                sdi_speed = sdi_limit;
                 self.nav.active_carrot = 4;
             }
         }
@@ -199,20 +215,50 @@ impl CarrotServ {
         let mut vehicle_curve_is_ramp = false;
         let mut school = 250.;
         let mut section = 250.;
+        // carrot_serv `_update_map_ramp_curves`: mapsd's ramp curves stand in
+        // only while stock navigation has no curve data of its own.
+        let ramp_target = car
+            .filter(|c| {
+                self.settings.vehicle_ramp_curve_control
+                    && !self.speed.external_active
+                    && self.vehicle_tbt.active
+                    && c.vehicle_navi_curve_road_allowed
+                    && !Self::vehicle_curve_available(c)
+            })
+            .map(|_| {
+                (
+                    self.settings.curve_lower_limit,
+                    self.settings.vehicle_curve_speed_factor,
+                )
+            });
+        self.map_ramp.update(
+            input.now,
+            v_ego,
+            self.speed.fork_cancel.paused,
+            ramp_target,
+            super::map_status::read_ramp_status,
+        );
+        let bump_distance = self.speed.bump_hold.update(
+            car,
+            self.vehicle_bump_enabled(),
+            self.settings.bump_end_distance,
+            delta,
+            input.now,
+        );
         if let Some(car) = car {
             if self.vehicle_camera(car) {
                 vehicle_camera = current_speed(
                     car.speed_limit_distance,
                     (
-                        car.speed_limit * self.settings.safety_factor,
-                        self.settings.control_end,
+                        camera_target(car.speed_limit * self.settings.safety_factor),
+                        self.settings.vehicle_control_end,
                     ),
                     self.settings.deceleration,
                 );
             }
-            if self.vehicle_bump(car) {
+            if self.bump_active(bump_distance) {
                 vehicle_bump = current_speed(
-                    car.speed_bump_distance,
+                    bump_distance,
                     (self.settings.bump_speed, self.settings.bump_time),
                     self.settings.deceleration,
                 );
@@ -220,6 +266,13 @@ impl CarrotServ {
             }
             vehicle_curve = self.vehicle_curve_speed(car);
             vehicle_curve_is_ramp = car.vehicle_navi_curve_is_ramp;
+            let map_ramp = self.map_ramp.speed(
+                self.settings.vehicle_curve_control_end,
+                self.settings.deceleration,
+            );
+            if map_ramp < vehicle_curve {
+                (vehicle_curve, vehicle_curve_is_ramp) = (map_ramp, true);
+            }
             if vehicle_curve < 250. {
                 self.nav.active_carrot = 6;
             }
@@ -228,11 +281,28 @@ impl CarrotServ {
                 self.nav.active_carrot = 6;
             }
             if self.vehicle_section(car) {
-                section = car.vehicle_navi_speed * self.settings.safety_factor;
+                let target = car.vehicle_navi_speed * self.settings.safety_factor;
+                // card's section average already converts its allowance
+                section = if self.settings.section_avg_control {
+                    target
+                } else {
+                    camera_target(target)
+                };
                 self.nav.active_carrot = 4;
             }
         }
         self.speed.tick_now = input.now;
+        let highway = super::atc::highway(
+            self.projected.as_ref().map(|p| &p.selection),
+            route_connected,
+            car,
+        );
+        // Stock navigation also knows an IC/JC ramp (LinkClass 2), where forks
+        // carry ramp speed signs.
+        let controlled_access = highway
+            || (self.vehicle_tbt.active
+                && car.is_some_and(|c| c.can_valid && c.vehicle_navi_curve_road_allowed));
+        self.speed.atc_road = (highway, controlled_access);
         let mut atc = self.auto_turn((self.nav.turn_info, self.nav.x_turn_distance), car, true);
         let mut next_atc = self.auto_turn(
             (self.nav.next_turn_info, self.nav.x_next_turn_distance),
@@ -241,11 +311,16 @@ impl CarrotServ {
         );
         self.note_turn(&atc.kind, input.now);
         let curve_floor = self.curve_floor(input.now);
-        if !matches!(self.settings.auto_turn_control, 2 | 3) {
+        let atc_mode = if self.vehicle_tbt.active && self.settings.vehicle_navi_atc_separate {
+            self.settings.vehicle_navi_atc_mode
+        } else {
+            self.settings.auto_turn_control
+        };
+        if !matches!(atc_mode, 2 | 3) {
             atc.desired = 250.;
             next_atc.desired = 250.;
         }
-        if !matches!(self.settings.auto_turn_control, 1 | 2) {
+        if !matches!(atc_mode, 1 | 2) {
             atc.kind = "none".into();
         }
         let ahead = self.nav.merge_ahead.take();
@@ -272,6 +347,12 @@ impl CarrotServ {
             turn_distance: self.nav.x_turn_distance,
             ego_kph: car.map_or(0., cluster_kph),
         });
+        // Before the rear camera (carrot_serv `bump_target`).
+        let bump_target = if legacy && self.nav.speed_type == 22 {
+            (sdi_speed, "bump")
+        } else {
+            (vehicle_bump, "hda_bump")
+        };
         let rear_holding = rear_speed < 250. && rear_speed <= sdi_speed;
         sdi_speed = sdi_speed.min(rear_speed);
         if rear_holding {
@@ -288,8 +369,11 @@ impl CarrotServ {
                 _ => "cam",
             }
         };
+        // 3: vision and the route always (it dropped vision until 12-16, so
+        // a curve the route line missed or drew wrong went unbraked); 4: the
+        // route alone, as 3 was.
         let mode = self.settings.turn_speed_mode;
-        let vision_cap = if matches!(mode, 1 | 2) {
+        let vision_cap = if matches!(mode, 1..=3) {
             input.vision_speed.abs().max(curve_floor)
         } else {
             f64::INFINITY
@@ -303,9 +387,18 @@ impl CarrotServ {
             f64::INFINITY
         };
         let mut candidates = [
-            (atc.desired, "atc"),
+            (
+                atc.desired,
+                if self.vehicle_tbt.active {
+                    "hda_atc"
+                } else {
+                    "atc"
+                },
+            ),
             (next_atc.desired, "atc2"),
             (sdi_speed, sdi_source),
+            // carrot_serv order: a section ties ahead of the spot camera.
+            (section, "hda_section"),
             (vehicle_camera, "hda"),
             (vehicle_bump, "hda_bump"),
             (
@@ -317,18 +410,22 @@ impl CarrotServ {
                 },
             ),
             (school, "school"),
-            (section, "hda_section"),
             (limit_speed, "road"),
             (gap, "gap"),
             (vision_cap, "vturn"),
             (route_cap, "route"),
         ];
         if let Some(car) = car {
-            if self.corner_exit(car.steering_angle_deg) {
+            let wheel = self.corner_exit(car.steering_angle_deg);
+            let path = self.path_exit.update(input.path_bend, car.v_ego);
+            if wheel || path {
                 release_curve_limits(&mut candidates, cluster_kph(car));
+            } else if vision_hold(input.path_bend, car.v_ego, self.settings.curve_factor) {
+                hold_vision_limit(&mut candidates, cluster_kph(car));
             }
         } else {
             self.corner_peak = 0.;
+            self.path_exit = PathExit::default();
         }
         let (desired, source) = candidates
             .into_iter()
@@ -336,7 +433,7 @@ impl CarrotServ {
             .min_by(|a, b| a.0.total_cmp(&b.0))
             .unwrap_or((250., "none"));
         let (desired_speed, source) = if let Some(car) = car {
-            self.gas_floor(car, desired, source, road_changed, input.now)
+            self.navigation_overrides(car, desired, source, road_changed, input.now, bump_target)
         } else {
             (desired, source.into())
         };
@@ -408,7 +505,7 @@ impl CarrotServ {
             .into();
         let provider = if matches!(
             source.as_str(),
-            "hda" | "hda_bump" | "hda_section" | "hda_curve" | "hda_ramp" | "school"
+            "hda" | "hda_bump" | "hda_section" | "hda_curve" | "hda_ramp" | "hda_atc" | "school"
         ) {
             "hda"
         } else if owner.is_some()
@@ -451,6 +548,57 @@ const CORNER_PEAK_MIN_DEG: f64 = 45.;
 const CORNER_UNWIND: f64 = 0.8;
 const CORNER_STRAIGHT_DEG: f64 = 15.;
 
+/// The model path's corner exit, for the curves the wheel never turns 45 deg
+/// through (a 60 km/h curve at 2 m/s2 is about 17 deg): the path's curvature
+/// now has fallen below PATH_UNWIND of the corner's peak, and 1-3 s ahead it
+/// stays under PATH_AHEAD of now (an S-bend's second half keeps it closed).
+/// Lateral acceleration (v2 * curvature) of PATH_MIN_LAT m/s2 makes a
+/// corner; under PATH_STRAIGHT_LAT the car is straight and it resets. Ahead
+/// above PATH_TIGHTEN of now (a tightening corner) closes it again. On 54
+/// engaged corners of 12-15 drives (IONIQ 5 PE 00000d1f/d21, Niro HEV
+/// 00000a03/a07/a0a) it opened 0.5 s after the lateral peak (median); 3
+/// opened up to 0.4 s before it, all junction turns past 200 deg of wheel
+/// that the wheel exit releases too. Users pressed the gas out of curves
+/// held at the curve speed to their end.
+const PATH_UNWIND: f64 = 0.8;
+const PATH_AHEAD: f64 = 0.6;
+const PATH_TIGHTEN: f64 = 0.9;
+const PATH_MIN_LAT: f64 = 1.0;
+const PATH_STRAIGHT_LAT: f64 = 0.5;
+
+#[derive(Clone, Debug, Default)]
+pub struct PathExit {
+    peak: f64,
+    open: bool,
+}
+
+impl PathExit {
+    /// Whether the curve limits may release, from the model path's
+    /// (curvature now, largest |curvature| 1-3 s ahead) at v_ego m/s.
+    pub fn update(&mut self, bend: Option<(f64, f64)>, v_ego: f64) -> bool {
+        let Some((now, ahead)) = bend.filter(|(n, a)| n.is_finite() && a.is_finite()) else {
+            *self = Self::default();
+            return false;
+        };
+        let now = now.abs();
+        let lateral = now * v_ego.max(0.).powi(2);
+        if !lateral.is_finite() || lateral < PATH_STRAIGHT_LAT {
+            *self = Self::default();
+            return false;
+        }
+        self.peak = self.peak.max(now);
+        if ahead > PATH_TIGHTEN * now {
+            self.open = false;
+        } else if lateral >= PATH_MIN_LAT
+            && ahead <= PATH_AHEAD * now
+            && now <= PATH_UNWIND * self.peak
+        {
+            self.open = true;
+        }
+        self.open
+    }
+}
+
 /// The ego speed in the speed targets' units (cluster km/h), as actor_tick
 /// gives the vision curve speed.
 fn cluster_kph(car: &super::types::CarState) -> f64 {
@@ -476,6 +624,43 @@ fn release_curve_limits(candidates: &mut [(f64, &str)], ego_kph: f64) {
     }
 }
 
+/// Inside a curve the vision limit stops asking for less than the current
+/// speed while the sharpest point of the model path within about 3 s stays
+/// under HOLD_BUDGET_RATIO of the vision curve's lateral budget, and never
+/// above HOLD_MAX_LAT. The car reaches a curve above the vision curve speed
+/// (the model sharpens the curve as it closes in and the planner follows the
+/// falling target late), so in 25 vision-limited curves of the 12-17..12-19
+/// logs 85 % of the slowing came after entry, hardest at or after the apex,
+/// where the path at the current speed asked a median 1.39 times the budget.
+/// This hold removes 44 % of that in-curve braking; a curve still sharper
+/// than the bound ahead keeps braking. The route and ATC limits are left alone.
+pub(super) fn vision_hold(bend: Option<(f64, f64)>, v_ego: f64, factor: f64) -> bool {
+    let Some((now, ahead)) = bend.filter(|(n, a)| n.is_finite() && a.is_finite()) else {
+        return false;
+    };
+    if !v_ego.is_finite() || v_ego <= 0. || !factor.is_finite() || factor <= 0. {
+        return false;
+    }
+    let speed_squared = v_ego * v_ego;
+    if now.abs() * speed_squared < HOLD_MIN_LAT {
+        return false;
+    }
+    let budget = crate::curve::LATERAL_BUDGET / factor.clamp(0.5, 3.);
+    now.abs().max(ahead.abs()) * speed_squared <= (budget * HOLD_BUDGET_RATIO).min(HOLD_MAX_LAT)
+}
+
+fn hold_vision_limit(candidates: &mut [(f64, &str)], ego_kph: f64) {
+    for (value, name) in candidates.iter_mut() {
+        if *name == "vturn" && ego_kph.is_finite() {
+            *value = value.max(ego_kph);
+        }
+    }
+}
+
+const HOLD_MIN_LAT: f64 = 1.0;
+const HOLD_BUDGET_RATIO: f64 = 1.4;
+const HOLD_MAX_LAT: f64 = 2.5;
+
 impl CarrotServ {
     /// Unwinding from a corner's peak: the wheel came back below CORNER_UNWIND
     /// of a peak of at least CORNER_PEAK_MIN_DEG. Winding again past that share
@@ -492,8 +677,397 @@ impl CarrotServ {
 }
 
 #[cfg(test)]
+mod camera_tests {
+    use super::{current_speed, CarrotServ, TickInput};
+    use crate::{
+        navigation::Projected,
+        serv::{settings::Settings, CarState},
+        sources::{Control, Instruction, Lifecycle, SafetyItem, Selection, Snapshot, Source},
+    };
+
+    #[test]
+    fn camera_time_follows_the_active_hazard_during_release_and_reacquisition() {
+        let root = tempfile::tempdir().unwrap();
+        let params = openpilot_params::Params::open(root.path(), "d").unwrap();
+        for (key, value) in [
+            ("AutoCurveSpeedLowerLimit", "30"),
+            ("AutoNaviSpeedCtrlMode", "2"),
+            ("VehicleSpeedCameraControlMode", "1"),
+            ("AutoNaviSpeedSafetyFactor", "100"),
+            ("AutoNaviSpeedDecelRate", "135"),
+            ("AutoRoadSpeedLimitOffset", "-1"),
+            ("AutoNaviSpeedCtrlEnd", "3"),
+            ("VehicleNaviSpeedCtrlEnd", "12"),
+        ] {
+            params.put(key, value.as_bytes()).unwrap();
+        }
+        let mut s = CarrotServ::new(Settings::read(&params).unwrap());
+        let mut input = TickInput {
+            now: 1.,
+            car: Some(CarState {
+                speed_limit: 60.,
+                speed_limit_distance: 180.,
+                ..CarState::default()
+            }),
+            selfdrive_alive: true,
+            distance_traveled: 0.,
+            vision_speed: 250.,
+            route_speed: 250.,
+            gps: Default::default(),
+            nav_instruction: None,
+            lane_change_wait: 0,
+            path_bend: None,
+        };
+        s.nav.active_count = 80;
+        s.nav.active_sdi_count = 80;
+        let stock = s.tick(input.clone());
+        assert_eq!((stock.source.as_str(), stock.desired_speed), ("hda", 60.));
+        // The external camera takes priority even when its speed is higher.
+        s.nav.speed_type = 1;
+        s.nav.speed_limit = 60.;
+        s.nav.speed_distance = 180.;
+        let external = s.tick(input.clone());
+        assert_eq!(external.source, "cam");
+        assert_eq!(external.desired_speed, current_speed(180., (60., 3.), 1.35));
+
+        input.distance_traveled = 180.;
+        let stock = s.tick(input.clone());
+        assert!(s.speed.external_active);
+        assert_eq!((stock.source.as_str(), stock.desired_speed), ("hda", 60.));
+        input.car.as_mut().unwrap().speed_limit_distance = 0.;
+        assert_eq!(s.tick(input.clone()).source, "road");
+        input.car.as_mut().unwrap().speed_limit_distance = 180.;
+        s.settings.vehicle_control_end = 6.;
+        let next_stock = s.tick(input.clone());
+        assert_eq!(next_stock.source, "hda");
+        assert_eq!(
+            next_stock.desired_speed,
+            current_speed(180., (60., 6.), 1.35)
+        );
+        s.nav.speed_type = 1;
+        s.nav.speed_limit = 60.;
+        s.nav.speed_distance = 180.;
+        let next_external = s.tick(input);
+        assert_eq!(next_external.source, "cam");
+        assert_eq!(next_external.desired_speed, external.desired_speed);
+    }
+
+    /// carrot's test_external_navigation_priority fixture, without ATC.
+    fn fixture(control_end: f64) -> CarrotServ {
+        CarrotServ::new(serde_json::from_value(serde_json::json!({"bump_speed":22.,"bump_time":5.,"bump_end_distance":6.,"control_end":control_end,"rear_hold_distance":100.,"control_mode":2,"vehicle_can_control":1,"school_control":true,"camera_control_mode":1,"safety_factor":1.,"deceleration":1.35,"countdown_mode":2,"turn_speed_mode":0,"map_turn_factor":0.,"auto_turn_speed":0.,"auto_turn_map_change":0,"auto_turn_control":0,"auto_turn_end":0.,"curve_lower_limit":30.,"is_metric":true,"road_limit_offset":-1.,"curve_factor":0.,"language":"en"})).unwrap())
+    }
+
+    fn run(s: &mut CarrotServ, car: &CarState, traveled: f64) -> super::Decision {
+        s.tick(TickInput {
+            now: 1.,
+            car: Some(car.clone()),
+            selfdrive_alive: true,
+            distance_traveled: traveled,
+            vision_speed: 250.,
+            route_speed: 250.,
+            gps: Default::default(),
+            nav_instruction: None,
+            lane_change_wait: 0,
+            path_bend: None,
+        })
+    }
+
+    /// A legacy packet's timers and SDI (carrot_serv.update).
+    fn legacy(s: &mut CarrotServ, (kind, limit, distance): (i64, f64, f64)) {
+        (s.nav.active_count, s.nav.active_sdi_count) = (80, 200);
+        (s.nav.speed_type, s.nav.speed_limit, s.nav.speed_distance) = (kind, limit, distance);
+    }
+
+    fn owner(source: Source, sequence: u64, control: Control) -> Projected {
+        Projected {
+            selection: Selection {
+                snapshot: Some(Snapshot {
+                    source,
+                    session_id: "camera".into(),
+                    sequence,
+                    lifecycle: Lifecycle::Guiding,
+                    received_mono_s: 0.,
+                    activation_epoch: 0,
+                    control,
+                    owner_received_mono_s: None,
+                    original_json: None,
+                }),
+                reason: "",
+                owner_age_s: None,
+                safety_age_s: None,
+                road_category_age_s: None,
+                projection_revision: 0,
+                transport_loss_age_s: None,
+                secondary_safety_age_s: None,
+            },
+            session_id: "camera".into(),
+            sequences: [sequence, 0, 0, 0, 0, 0],
+        }
+    }
+
+    /// A 60 km/h camera `distance` m ahead, none at 0.
+    fn camera(distance: f64) -> Option<SafetyItem> {
+        (distance > 0.).then(|| {
+            serde_json::from_value(serde_json::json!({"type": 1, "distance_m": distance, "speed_limit_kph": 60., "received_mono_s": 0.})).unwrap()
+        })
+    }
+
+    /// test_connected_rear_hold_blocks_stock_camera_until_its_endpoint and
+    /// test_connected_external_warning_blocks_lower_stock_camera_until_clear
+    #[test]
+    fn an_external_warning_or_rear_hold_keeps_the_stock_camera_off_until_clear() {
+        let car = CarState {
+            v_ego: 22. / 3.6,
+            speed_limit: 30.,
+            speed_limit_distance: 10.,
+            vehicle_navi_active: true,
+            ..CarState::default()
+        };
+        let mut s = fixture(10.);
+        legacy(&mut s, (75, 60., 20.));
+        assert_eq!(run(&mut s, &car, 0.).source, "cam");
+        legacy(&mut s, (-1, 0., 0.));
+        let d = run(&mut s, &car, 119.);
+        assert_eq!((d.source.as_str(), d.desired_speed), ("cam", 60.));
+        assert_eq!(s.speed.left_speed_seconds, 100);
+        assert!(!d.vehicle_display.0);
+        let d = run(&mut s, &car, 120.);
+        assert_eq!(
+            (d.source.as_str(), d.desired_speed, d.vehicle_display.0),
+            ("hda", 30., true)
+        );
+        for kind in [4, 7, 22, 100, 101] {
+            let mut s = fixture(10.);
+            s.settings.control_mode = 3;
+            legacy(&mut s, (kind, 60., 20.));
+            let d = run(&mut s, &car, 0.);
+            assert!(d.desired_speed == 60. && !d.vehicle_display.0, "{kind}");
+            if matches!(kind, 100 | 101) {
+                assert_eq!(run(&mut s, &car, 250.).desired_speed, 60.);
+            }
+            let d = run(&mut s, &car, 271.);
+            assert_eq!((d.source.as_str(), d.desired_speed), ("hda", 30.), "{kind}");
+        }
+    }
+
+    /// test_waze_camera_still_has_priority_with_carrot_sdi_off
+    #[test]
+    fn a_waze_camera_keeps_priority_with_the_carrot_sdi_off() {
+        let mut s = fixture(6.);
+        (s.settings.control_mode, s.settings.vehicle_can_control) = (0, 0);
+        let car = CarState {
+            v_ego: 20.,
+            speed_limit: 30.,
+            speed_limit_distance: 10.,
+            ..CarState::default()
+        };
+        // native::kisa: a 60 km/h road and a Waze camera 50 m ahead
+        s.nav.active_kisa_count = 100;
+        s.nav.road_limit = 60.;
+        (s.nav.speed_type, s.nav.speed_limit, s.nav.speed_distance) = (101, 60., 50.);
+        let d = run(&mut s, &car, 0.);
+        assert_eq!((d.source.as_str(), d.desired_speed), ("waze", 60.));
+        let d = run(&mut s, &car, 301.);
+        assert_eq!((d.source.as_str(), d.desired_speed), ("hda", 30.));
+    }
+
+    /// test_camera_time_follows_hazard_during_guidance_and_reacquisition
+    #[test]
+    fn stock_camera_and_junction_follow_the_external_hazard_and_route() {
+        for source in [Source::TmapLegacy, Source::CarrotNaviV2] {
+            let legacy = source == Source::TmapLegacy;
+            // legacy guidance is nGoPosDist, carrotNavi's guidanceActive
+            let send = |s: &mut CarrotServ, sequence, sdi, guiding| {
+                s.project(owner(
+                    source,
+                    sequence,
+                    Control {
+                        safety: camera(sdi),
+                        speed_present: true,
+                        route_present: legacy,
+                        remaining_distance_m: if legacy && guiding { 3000. } else { 0. },
+                        guidance_active: !legacy && guiding,
+                        status_present: !legacy,
+                        ..Control::default()
+                    },
+                ));
+            };
+            let mut s = fixture(3.);
+            s.settings.vehicle_control_end = 12.;
+            s.settings.rear_hold_distance = 0.;
+            let mut car = CarState {
+                v_ego: 20.,
+                speed_limit: 60.,
+                speed_limit_distance: 180.,
+                vehicle_navi_active: true,
+                vehicle_navi_speed: 60.,
+                vehicle_navi_junction_type: 1,
+                vehicle_navi_junction_side: 2,
+                vehicle_navi_junction_distance: 130.,
+                ..CarState::default()
+            };
+            // At 60 km/h the 12 s stock margin is 200 m, the 3 s external one 50 m.
+            send(&mut s, 1, 0., false);
+            let d = run(&mut s, &car, 0.);
+            assert!(s.speed.external_active);
+            assert_eq!(d.vehicle_junction_display, (1, 2, 130));
+            assert_eq!(
+                (d.source.as_str(), d.desired_speed, d.vehicle_display),
+                ("hda", 60., (true, 60, false))
+            );
+            send(&mut s, 2, 180., true);
+            let d = run(&mut s, &car, 0.);
+            assert_eq!(d.vehicle_junction_display.0, 0);
+            assert_eq!((d.source.as_str(), d.desired_speed.trunc()), ("cam", 90.));
+            assert!(!d.vehicle_display.0);
+            let d = run(&mut s, &car, 180.);
+            assert!(s.speed.external_active && crate::wire::external_route_connected(&s));
+            assert_eq!((d.source.as_str(), d.desired_speed), ("hda", 60.));
+            assert_eq!(s.speed.left_speed_seconds, 8);
+            s.settings.control_end = 5.;
+            assert_eq!(run(&mut s, &car, 180.).desired_speed, 60.);
+            car.speed_limit_distance = 0.;
+            assert_eq!(run(&mut s, &car, 180.).source, "road");
+            car.speed_limit_distance = 180.;
+            s.settings.vehicle_control_end = 10.;
+            let d = run(&mut s, &car, 180.);
+            assert_eq!((d.source.as_str(), d.desired_speed.trunc()), ("hda", 63.));
+            send(&mut s, 3, 190., true);
+            let d = run(&mut s, &car, 180.);
+            assert_eq!((d.source.as_str(), d.desired_speed.trunc()), ("cam", 85.));
+            send(&mut s, 4, 0., false);
+            let d = run(&mut s, &car, 180.);
+            assert_eq!(
+                (d.source.as_str(), d.vehicle_junction_display.0),
+                ("hda", 1)
+            );
+        }
+    }
+
+    /// test_off_route_restores_stock_camera_and_junction_while_connected
+    #[test]
+    fn off_route_restores_the_stock_camera_and_junction_while_connected() {
+        let mut s = fixture(6.);
+        s.settings.vehicle_control_end = 12.;
+        let car = CarState {
+            v_ego: 20.,
+            speed_limit: 30.,
+            speed_limit_distance: 10.,
+            vehicle_navi_junction_type: 1,
+            vehicle_navi_junction_distance: 120.,
+            ..CarState::default()
+        };
+        for (off_route, expected) in [(false, ("cam", 0)), (true, ("hda", 1))] {
+            s.project(owner(
+                Source::CarrotNaviV2,
+                1,
+                Control {
+                    safety: camera(20.),
+                    speed_present: true,
+                    guidance_active: true,
+                    status_present: true,
+                    off_route,
+                    ..Control::default()
+                },
+            ));
+            let d = run(&mut s, &car, 0.);
+            assert!(s.speed.external_active);
+            assert_eq!((d.source.as_str(), d.vehicle_junction_display.0), expected);
+        }
+    }
+
+    /// test_junction_returns_when_only_legacy_turn_expires
+    #[test]
+    fn the_junction_returns_when_only_the_legacy_turn_expires() {
+        let mut s = fixture(6.);
+        let car = CarState {
+            v_ego: 20.,
+            vehicle_navi_junction_type: 2,
+            vehicle_navi_junction_distance: 150.,
+            ..CarState::default()
+        };
+        let turn = Instruction {
+            present: true,
+            turn_type: 12,
+            distance_m: 100.,
+            ..Instruction::default()
+        };
+        s.project(owner(
+            Source::TmapLegacy,
+            1,
+            Control {
+                current: turn,
+                speed_present: true,
+                ..Control::default()
+            },
+        ));
+        assert_eq!(run(&mut s, &car, 0.).vehicle_junction_display.0, 0);
+        let d = run(&mut s, &car, 151.);
+        assert!(s.speed.external_active);
+        assert_eq!(d.vehicle_junction_display.0, 2);
+    }
+
+    /// test_stock_camera_reloads_its_own_margin_on_pedal_release
+    #[test]
+    fn the_stock_camera_resumes_with_its_own_margin_after_the_pedal() {
+        let mut s = fixture(3.);
+        s.settings.vehicle_control_end = 12.;
+        s.settings.camera_control_mode = 3;
+        let mut car = CarState {
+            v_ego: 20.,
+            speed_limit: 60.,
+            speed_limit_distance: 180.,
+            ..CarState::default()
+        };
+        legacy(&mut s, (-1, 0., 0.)); // connected without an SDI
+        assert_eq!(run(&mut s, &car, 0.).desired_speed, 60.);
+        car.gas_pressed = true;
+        assert_ne!(run(&mut s, &car, 0.).source, "hda");
+        (s.settings.control_end, s.settings.vehicle_control_end) = (12., 3.);
+        car.gas_pressed = false;
+        let d = run(&mut s, &car, 0.);
+        assert_eq!((d.source.as_str(), d.desired_speed.trunc()), ("hda", 90.));
+        s.settings.camera_control_mode = 0;
+        assert_ne!(run(&mut s, &car, 0.).source, "hda");
+    }
+}
+
+#[cfg(test)]
 mod corner_exit_tests {
-    use super::release_curve_limits;
+    use super::{hold_vision_limit, release_curve_limits, vision_hold, PathExit};
+
+    #[test]
+    fn inside_a_curve_the_vision_limit_holds_the_speed_up_to_the_lateral_bound() {
+        let v = 70. / 3.6;
+        // Factor 1.0: budget 1.9, bound min(2.66, 2.5) = 2.5 m/s2.
+        let k = |a: f64| a / (v * v);
+        assert!(vision_hold(Some((k(1.6), k(2.2))), v, 1.0));
+        assert!(
+            !vision_hold(Some((k(1.6), k(2.6))), v, 1.0),
+            "sharper ahead"
+        );
+        assert!(
+            !vision_hold(Some((k(0.8), k(2.0))), v, 1.0),
+            "not in the curve yet"
+        );
+        // Factor 1.25: budget 1.52, bound 2.13 m/s2.
+        assert!(!vision_hold(Some((k(1.6), k(2.2))), v, 1.25));
+        assert!(
+            vision_hold(Some((k(-1.6), k(2.0))), v, 1.25),
+            "either direction"
+        );
+        assert!(!vision_hold(None, v, 1.0));
+        assert!(
+            !vision_hold(Some((k(1.6), k(1.6))), v, 0.),
+            "no factor read"
+        );
+        let mut c = [(55., "vturn"), (50., "route"), (40., "atc"), (60., "cam")];
+        hold_vision_limit(&mut c, 66.);
+        assert_eq!(
+            c,
+            [(66., "vturn"), (50., "route"), (40., "atc"), (60., "cam")]
+        );
+    }
     use crate::serv::{settings::Settings, CarrotServ};
 
     fn serv() -> CarrotServ {
@@ -531,6 +1105,44 @@ mod corner_exit_tests {
     }
 
     #[test]
+    fn the_model_path_opens_the_exit_of_a_curve_the_wheel_never_turns_45_deg() {
+        let mut e = PathExit::default();
+        let v = 60. / 3.6;
+        // 2 m/s2 at 60 km/h: curvature 0.0072. Entry, apex, unwinding.
+        let steps = [
+            (0.004, 0.0072),  // entering: the curve ahead is sharper
+            (0.0072, 0.0070), // apex
+            (0.0068, 0.0030), // ahead eases, but not yet below 80 % of the peak
+            (0.0055, 0.0025), // unwinding
+            (0.0045, 0.0040), // ahead still under the 90 % tightening line
+            (0.0004, 0.),     // straight
+        ];
+        let open: Vec<bool> = steps.iter().map(|b| e.update(Some(*b), v)).collect();
+        assert_eq!(open, [false, false, false, true, true, false]);
+    }
+
+    #[test]
+    fn an_s_bend_a_tightening_curve_or_no_model_keeps_the_exit_shut() {
+        let v = 50. / 3.6;
+        let mut e = PathExit::default();
+        e.update(Some((0.01, 0.01)), v);
+        assert!(
+            !e.update(Some((0.007, 0.009)), v),
+            "the S-bend's other half ahead"
+        );
+        assert!(e.update(Some((0.007, 0.003)), v));
+        assert!(!e.update(Some((0.007, 0.0065)), v), "tightening again");
+        assert!(!e.update(None, v));
+        assert_eq!(e.peak, 0.);
+        let mut slow = PathExit::default();
+        slow.update(Some((0.01, 0.)), 5.);
+        assert!(
+            !slow.update(Some((0.007, 0.)), 5.),
+            "0.18 m/s2 is no corner"
+        );
+    }
+
+    #[test]
     fn only_curve_limits_are_raised_to_the_current_speed() {
         let mut c = vec![
             (23., "vturn"),
@@ -550,5 +1162,86 @@ mod corner_exit_tests {
                 (50., "road")
             ]
         );
+    }
+}
+
+#[cfg(test)]
+mod camera_target_tests {
+    use crate::serv::{settings::Settings, CarState, CarrotServ, GpsInput, TickInput};
+
+    fn desired(gps_speed_ratio: f64, section_avg_control: bool, car: &CarState) -> (f64, String) {
+        let mut settings: Settings = serde_json::from_value(serde_json::json!({"bump_speed":30.,"bump_time":2.,"bump_end_distance":0.,"control_end":6.,"rear_hold_distance":0.,"control_mode":2,"vehicle_can_control":1,"school_control":false,"camera_control_mode":1,"safety_factor":1.,"deceleration":1.,"countdown_mode":0,"turn_speed_mode":0,"map_turn_factor":0.,"auto_turn_speed":0.,"auto_turn_map_change":0,"auto_turn_control":0,"auto_turn_end":0.,"curve_lower_limit":0.,"is_metric":true,"road_limit_offset":0.,"curve_factor":0.,"language":"en"})).unwrap();
+        assert_eq!(settings.gps_speed_ratio, 0.);
+        settings.gps_speed_ratio = gps_speed_ratio;
+        settings.section_avg_control = section_avg_control;
+        let decision = CarrotServ::new(settings).tick(TickInput {
+            now: 1.,
+            car: Some(car.clone()),
+            selfdrive_alive: true,
+            distance_traveled: 0.,
+            vision_speed: 250.,
+            route_speed: 250.,
+            gps: GpsInput::default(),
+            nav_instruction: None,
+            lane_change_wait: 0,
+            path_bend: None,
+        });
+        (decision.desired_speed, decision.source)
+    }
+
+    /// carrot_serv.update_navi: camera and section targets go through the
+    /// true-speed conversion, a bump target does not.
+    #[test]
+    fn camera_and_section_targets_mean_true_speed() {
+        // owner's car: k = 1 / 1.022, vCluRatio = 1.022 / 1.063: 100 true is 106.3 on the cluster
+        let (k, ratio) = (1. / 1.022, 1.022 / 1.063);
+        let car = CarState {
+            v_ego: 25.,
+            v_clu_ratio: ratio,
+            ..CarState::default()
+        };
+        let section = CarState {
+            vehicle_navi_section_active: true,
+            vehicle_navi_speed: 100.,
+            ..car.clone()
+        };
+        let camera = CarState {
+            speed_limit: 100.,
+            speed_limit_distance: 10.,
+            ..car.clone()
+        };
+        let bump = CarState {
+            speed_bump_distance: 10.,
+            ..car
+        };
+        // VehicleNaviSectionAvgControl: card already converts the section
+        // target, so only the camera is converted here.
+        assert_eq!(desired(k, true, &section), (100., "hda_section".to_owned()));
+        let (speed, _) = desired(k, true, &camera);
+        assert!((speed - 106.3).abs() < 1e-9, "{speed}");
+        for (car, source, off, on) in [
+            (section, "hda_section", 100., 106.3),
+            (camera, "hda", 100., 106.3),
+            (bump, "hda_bump", 30., 30.),
+        ] {
+            assert_eq!(desired(0., false, &car), (off, source.to_owned()));
+            let (speed, from) = desired(k, false, &car);
+            assert!((speed - on).abs() < 1e-9, "{source}: {speed}");
+            assert_eq!(from, source);
+        }
+    }
+
+    /// test_section_source_wins_tie_over_spot_camera_source
+    #[test]
+    fn a_section_wins_a_tie_with_the_spot_camera() {
+        let car = CarState {
+            v_ego: 25.,
+            vehicle_navi_section_active: true,
+            vehicle_navi_speed: 100.,
+            speed_limit: 100.,
+            speed_limit_distance: 10.,
+            ..CarState::default()
+        };
+        assert_eq!(desired(0., false, &car), (100., "hda_section".to_owned()));
     }
 }

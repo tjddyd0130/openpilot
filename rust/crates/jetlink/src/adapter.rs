@@ -12,12 +12,25 @@ pub struct Adapter {
     previous_features: Vec<f32>,
     /// A navigation graph (N16): `navigation` follows the 12 scalars.
     navigation: bool,
+    /// The extra inputs' floats (`behavior_cond`), the last of every frame.
+    extra: Vec<f32>,
 }
 impl Adapter {
     pub fn new() -> Result<Self, Error> {
         Self::for_spec(&crate::model_spec::ModelSpec::parse(
             contract::CONTRACT_JSON.as_bytes(),
         )?)
+    }
+    pub fn for_session(session: &crate::session_contract::SessionContract) -> Result<Self, Error> {
+        let mut adapter = Self::for_spec(&session.spec)?;
+        if session.host_parallax.is_some() {
+            // Jetson Parallax v2 returns the compact 2214-float reply (`PREFIX` + action + scene),
+            // omitting `hidden_state` and `pad` while preserving all driving slices inside `0..2066`.
+            adapter.slices.remove("hidden_state");
+            adapter.slices.remove("pad");
+            adapter.output_count = crate::parallax_wire::REPLY;
+        }
+        Ok(adapter)
     }
     pub fn for_spec(spec: &crate::model_spec::ModelSpec) -> Result<Self, Error> {
         spec.validate()?;
@@ -43,6 +56,7 @@ impl Adapter {
             },
             previous_desire: [0.0; 8],
             navigation: spec.navigation(),
+            extra: spec.extra_floats()?,
             reset_next: true,
             plan: slices["plan"],
             slices,
@@ -100,13 +114,14 @@ impl Adapter {
         navigation: &[f32; crate::model_spec::NAVIGATION_FLOATS],
         packed_count: usize,
     ) -> Result<Vec<f32>, Error> {
-        let extra = if self.navigation {
+        let extended = if self.navigation {
             crate::model_spec::NAVIGATION_FLOATS
         } else {
             self.previous_features.len()
         };
+        let scalars = 12 + self.extra.len();
         // Only a graph without navigation can send the scalars alone.
-        if packed_count != 12 + extra && (self.navigation || packed_count != 12) {
+        if packed_count != scalars + extended && (self.navigation || packed_count != scalars) {
             return Err(Error::Contract("session recurrent packed size"));
         }
         if self.navigation && !navigation.iter().all(|v| v.is_finite()) {
@@ -117,13 +132,36 @@ impl Adapter {
             .ok_or(Error::Contract("prepared controls missing"))?;
         let mut packed = Vec::with_capacity(packed_count);
         packed.extend_from_slice(&controls);
-        if packed_count > 12 {
+        if packed_count > scalars {
             if self.navigation {
                 packed.extend_from_slice(navigation);
             } else {
                 packed.extend_from_slice(&self.previous_features);
             }
         }
+        packed.extend_from_slice(&self.extra);
+        Ok(packed)
+    }
+    pub fn prepare_host_parallax(
+        &mut self,
+        warped: &[u8],
+        desire: [f32; 8],
+        traffic: [f32; 2],
+        action: [f32; 2],
+        wire_tail: &[f32],
+        packed_count: usize,
+    ) -> Result<Vec<f32>, Error> {
+        if packed_count != crate::parallax_wire::BASE_SCALARS + wire_tail.len()
+            || !wire_tail.iter().all(|v| v.is_finite())
+        {
+            return Err(Error::Contract("host Parallax packed size/finite"));
+        }
+        let controls = self
+            .prepare(warped, desire, traffic, action, false)?
+            .ok_or(Error::Contract("prepared controls missing"))?;
+        let mut packed = Vec::with_capacity(packed_count);
+        packed.extend_from_slice(&controls);
+        packed.extend_from_slice(wire_tail);
         Ok(packed)
     }
     pub fn parse(
@@ -211,5 +249,38 @@ mod n16_tests {
         let output = vec![0.01f32; spec.output_count().unwrap()];
         let deadline = crate::Deadline(crate::now_ns() + 1_000_000_000);
         adapter.parse(&output, deadline).expect("N16 output parses");
+    }
+
+    #[test]
+    fn an_extra_input_ends_every_frame_after_navigation() {
+        let mut spec = crate::model_spec::ModelSpec::parse(include_bytes!(
+            "../data/behavior_conditioning.json"
+        ))
+        .unwrap();
+        let warped = vec![0u8; contract::WARPED_BYTES];
+        let navigation = [2.5f32; crate::model_spec::NAVIGATION_FLOATS];
+        let pack = |spec: &crate::model_spec::ModelSpec, count| {
+            Adapter::for_spec(spec).unwrap().prepare_session(
+                &warped,
+                [0.; 8],
+                [1., 0.],
+                [0.2, 0.3],
+                &navigation,
+                count,
+            )
+        };
+        let packed = pack(&spec, 13).unwrap();
+        assert_eq!(
+            packed,
+            [0., 0., 0., 0., 0., 0., 0., 0., 1., 0., 0.2, 0.3, 1.]
+        );
+        assert!(pack(&spec, 12).is_err());
+        spec.input_shapes
+            .insert("nav_map".into(), vec![1, 1, 256, 256]);
+        spec.input_shapes.insert("navigation".into(), vec![1, 47]);
+        let packed = pack(&spec, 60).unwrap();
+        assert_eq!(&packed[12..59], &navigation);
+        assert_eq!(packed[59], 1.);
+        assert!(pack(&spec, 59).is_err());
     }
 }

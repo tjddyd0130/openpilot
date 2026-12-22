@@ -90,9 +90,6 @@ struct AppSelection {
     /// Our engine request was given back to the App and must be made again
     /// before the next modeld session.
     released: bool,
-    /// `at` of the comma's pick named in the last hello; a new pick made
-    /// while parked reconnects so the App hears it.
-    pick_at: Option<f64>,
     /// Active Jetson Orin preference key (`"default"`, `"n16-kr-v8"`, ...) for
     /// this session; changing it while parked triggers a reconnect.
     orin_key: Option<String>,
@@ -102,52 +99,40 @@ fn parked() -> bool {
     read("IsOffroad").is_ok_and(|value| value.trim() == "1")
         && !read("IsOnroad").is_ok_and(|value| value.trim() == "1")
 }
-/// `at` of the pick named in the last hello of this process, as f64 bits;
-/// 0 for none. In P (`crate::park`) only a pick not named yet rejoins, so
-/// shifting into P does not drop the link every time.
-static NAMED_PICK_AT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-fn named_pick_at() -> Option<f64> {
-    let bits = NAMED_PICK_AT.load(std::sync::atomic::Ordering::Acquire);
-    (bits != 0).then(|| f64::from_bits(bits))
-}
 impl<T: Transport> Client<T> {
     /// The hidden_state range a protocol-3 stateful session leaves out of
     /// replies. carrot's client asked for the whole vector (WANT_HIDDEN)
     /// though nothing on the comma reads a stateful graph's hidden state.
     fn omitted_hidden(&self) -> Option<[usize; 2]> {
         let contract = self.session_contract();
-        (contract.version == wire::Version::V3 && contract.spec.stateful())
-            .then(|| contract.spec.range("hidden_state").ok())
-            .flatten()
+        // Parallax reads the camera features in it.
+        (contract.version == wire::Version::V3
+            && contract.spec.stateful()
+            && !contract.spec.parallax())
+        .then(|| contract.spec.range("hidden_state").ok())
+        .flatten()
     }
 
-    /// HELLO: our identity, and on protocol 3 the model picked on the comma.
+    /// HELLO: our identity. Never a model: the App runs the one picked in the
+    /// App, and the comma's model library is the eGPU's alone. On v2 only, when
+    /// the Jetson Orin preference selects a host-Parallax profile, offer its
+    /// matching capability so a signed Jetson runtime negotiates the v2 wire.
     fn hello_payload(
-        &mut self,
         nonce: &str,
-    ) -> Result<(Vec<u8>, Option<crate::app_pick::AppPick>), Error> {
-        let mut hello = json!({"client":{"name":"jetlinkd-rs","nonce":nonce}});
-        let pick = self
-            .app
-            .as_ref()
-            // Only while parked: a link that drops and rejoins on the road
-            // keeps the model the App runs; the pick goes at the next park.
-            // In P, stopped and disengaged counts (crate::park): in cars whose
-            // comma turns off with the ignition there is no other park.
-            .filter(|app| {
-                self.transport.version() == wire::Version::V3
-                    && ((app.parked)() || crate::park::in_park())
-            })
-            .and_then(|app| crate::app_pick::current(&app.cache));
-        if let Some(pick) = &pick {
-            // Inside `client`: the App reads the pick from the hello's client.
-            hello["client"]["pick"] = pick.hello(crate::now_ns() as f64 / 1e9);
-            NAMED_PICK_AT.store(pick.at.to_bits(), std::sync::atomic::Ordering::Release);
+        parallax_offer: Option<crate::parallax_wire::Mode>,
+    ) -> Result<Vec<u8>, Error> {
+        let mut client = serde_json::Map::new();
+        client.insert("name".into(), json!("jetlinkd-rs"));
+        client.insert("nonce".into(), json!(nonce));
+        if let Some(mode) = parallax_offer {
+            client.insert(
+                mode.capability().into(),
+                json!(crate::parallax_wire::SPEC_SHA),
+            );
         }
-        if let Some(app) = &mut self.app {
-            app.pick_at = pick.as_ref().map(|pick| pick.at);
-        }
-        Ok((serde_json::to_vec(&hello)?, pick))
+        Ok(serde_json::to_vec(
+            &json!({"client": Value::Object(client)}),
+        )?)
     }
 
     pub fn new(transport: T) -> Self {
@@ -185,7 +170,6 @@ impl<T: Transport> Client<T> {
             connected: std::sync::Arc::new(|| true),
             parked: std::sync::Arc::new(parked),
             released: false,
-            pick_at: None,
             orin_key: None,
         });
         client
@@ -303,19 +287,9 @@ impl<T: Transport> Client<T> {
                 );
                 return Err(Error::Contract("Orin model picked on the comma"));
             }
-            if let Some(app) = &self.app {
-                let picked = crate::app_pick::current(&app.cache).map(|pick| pick.at);
-                if self.transport.version() == wire::Version::V3
-                    && picked.is_some()
-                    && picked != app.pick_at
-                {
-                    // Rejoin: the next hello carries the new pick.
-                    return Err(Error::Contract("model picked on the comma"));
-                }
-            }
             self.release_app_request()?;
         } else if self.picked_in_park() {
-            return Err(Error::Contract("model picked on the comma"));
+            return Err(Error::Contract("Orin model picked on the comma"));
         }
         self.idle_at = crate::now_ns().saturating_add(2_000_000_000);
         let deadline = Deadline::after(Duration::from_millis(500))?;
@@ -335,9 +309,8 @@ impl<T: Transport> Client<T> {
         let current = crate::jetson_pick::read(&app.cache).ok()?;
         (current != *active).then(|| (active.clone(), current))
     }
-    /// A pick made on the comma that the App or Jetson has not heard, while in P,
-    /// stopped and disengaged (`crate::park`): the link rejoins so the next
-    /// hello carries it. Only a pick not named before counts.
+    /// An Orin model picked on the comma that the Jetson does not run yet, while
+    /// in P, stopped and disengaged (`crate::park`): the link rejoins for it.
     fn picked_in_park(&self) -> bool {
         let Some(app) = &self.app else {
             return false;
@@ -352,11 +325,7 @@ impl<T: Transport> Client<T> {
             );
             return true;
         }
-        if self.transport.version() != wire::Version::V3 {
-            return false;
-        }
-        let picked = crate::app_pick::current(&app.cache).map(|pick| pick.at);
-        picked.is_some() && picked != app.pick_at && picked != named_pick_at()
+        false
     }
     /// Lets this link carry carrot's auxiliary vision when the App offers it.
     pub fn set_aux(&mut self, hub: std::sync::Arc<crate::aux::Hub>) {
@@ -428,7 +397,7 @@ impl<T: Transport> Client<T> {
         self.require_setup()?;
         let deadline = Deadline::after(Duration::from_secs(2))?;
         let nonce = self.client_nonce.clone().unwrap_or_default();
-        let payload = self.hello_payload(&nonce)?.0;
+        let payload = Self::hello_payload(&nonce, None)?;
         let sequence = self.send(1, &payload, deadline)?;
         let hello: Value =
             serde_json::from_slice(&self.expect_setup(2, sequence, deadline)?.payload)?;
@@ -784,7 +753,14 @@ impl<T: Transport> Client<T> {
         File::open("/dev/urandom")?.read_exact(&mut nonce)?;
         let nonce: String = nonce.iter().map(|v| format!("{v:02x}")).collect();
         self.client_nonce = Some(nonce.clone());
-        let (payload, pick) = self.hello_payload(&nonce)?;
+        let parallax_offer = if self.transport.version() == wire::Version::V2 {
+            self.app
+                .as_ref()
+                .and_then(|app| crate::jetson_pick::host_parallax_for_cache(&app.cache))
+        } else {
+            None
+        };
+        let payload = Self::hello_payload(&nonce, parallax_offer)?;
         let seq = self.send(1, &payload, deadline)?;
         let mut hello: Value = serde_json::from_slice(&self.expect(2, seq, deadline)?.payload)?;
         if hello["protocol"].as_u64() != Some(self.transport.version() as u64) {
@@ -845,9 +821,7 @@ impl<T: Transport> Client<T> {
         }
         let fallback =
             crate::model_spec::ModelSpec::parse(crate::model_spec::LEGACY_JSON.as_bytes())?;
-        // The App answers with the newer of its pick and ours; when that is
-        // ours, ask for it whatever the App has loaded (hot swap), else
-        // follow the App's own choice.
+        // An App runs its own choice; only a Jetson Orin takes ours.
         let is_orin = path == "usb"
             && (hello["carrot_host"] == "jetson" || hello["carrot_host"].is_null())
             && hello["backend"] == "trt"
@@ -883,7 +857,29 @@ impl<T: Transport> Client<T> {
         };
         if let Some(model) = &orin {
             let short = &model.spec.sha256[..12];
-            if self.transport.version() == wire::Version::V2
+            if let Some(mode) = model.host_parallax {
+                let negotiated = self.transport.version() == wire::Version::V2
+                    && parallax_offer == Some(mode)
+                    && hello["stateful_v2"] == true
+                    && hello[mode.capability()].as_str() == Some(crate::parallax_wire::SPEC_SHA);
+                if !negotiated {
+                    crate::diag::log_dedup(
+                        cache_dir.as_deref(),
+                        format!(
+                            "orin refused ({}): Jetson Parallax profile mismatch (proto=v{}, stateful_v2={}, cap={}={:?}, commit={commit_short})",
+                            model.name,
+                            self.transport.version() as u16,
+                            hello["stateful_v2"] == true,
+                            mode.capability(),
+                            hello.get(mode.capability()).and_then(Value::as_str),
+                        ),
+                    );
+                    return Err(Error::Peer(
+                        "Jetson Parallax profile mismatch; update and reboot Jetson while parked"
+                            .into(),
+                    ));
+                }
+            } else if self.transport.version() == wire::Version::V2
                 && (hello["stateful_v2"] != true || hello["carrot_nav_u8_v1"] != true)
             {
                 crate::diag::log_dedup(
@@ -919,10 +915,7 @@ impl<T: Transport> Client<T> {
                 ),
             );
         }
-        let ours = orin
-            .as_ref()
-            .or_else(|| pick.as_ref().filter(|pick| follows_app && pick.won(&hello)));
-        if follows_app && ours.is_none() {
+        if follows_app {
             let until = Deadline::after(Duration::from_secs(300))?;
             while hello["loaded"].is_null() {
                 self.report("loading", "app-selection", None, None);
@@ -947,7 +940,7 @@ impl<T: Transport> Client<T> {
             .as_ref()
             .ok_or(Error::Contract("App selection missing"))?;
         crate::selection::approved(&app.cache)?;
-        let selected = if let Some(pick) = &ours {
+        let selected = if let Some(pick) = &orin {
             pick.spec.sha256.clone()
         } else if follows_app {
             hello["loaded"]
@@ -968,7 +961,7 @@ impl<T: Transport> Client<T> {
         if !preloaded {
             self.require_setup()?;
         }
-        if follows_app && ours.is_none() {
+        if follows_app {
             let deadline = Deadline::after(Duration::from_secs(2))?;
             let sequence = self.send(12, b"{}", deadline)?;
             let current: Value =
@@ -977,7 +970,7 @@ impl<T: Transport> Client<T> {
                 return Err(Error::Contract("App engine changed before approval"));
             }
         }
-        let bytes = if let Some(pick) = &ours {
+        let bytes = if let Some(pick) = &orin {
             pick.spec.nbytes
         } else if selected == fallback.sha256 {
             fallback.nbytes
@@ -1003,7 +996,7 @@ impl<T: Transport> Client<T> {
             ),
         );
         if state["state"] == "need_upload" {
-            if let Some(pick) = &ours {
+            if let Some(pick) = &orin {
                 if orin_default_n16
                     && !self.app.as_ref().is_some_and(|app| (app.parked)())
                     && !crate::park::in_park()
@@ -1022,9 +1015,6 @@ impl<T: Transport> Client<T> {
                             cache_dir.as_deref(),
                             format!("upload_picked_model failed for {}: {error}", pick.name),
                         );
-                        if let (None, Some(app)) = (&orin, &self.app) {
-                            crate::app_pick::failed(&app.cache, pick);
-                        }
                         return Err(error);
                     }
                     Ok(state) => state,
@@ -1040,9 +1030,6 @@ impl<T: Transport> Client<T> {
             match state["state"].as_str() {
                 Some("ready") => break,
                 Some(bad @ ("failed" | "need_upload")) => {
-                    if let (None, Some(pick), Some(app)) = (&orin, &ours, &self.app) {
-                        crate::app_pick::failed(&app.cache, pick);
-                    }
                     let detail = state["detail"].as_str().unwrap_or("").trim();
                     crate::diag::log(
                         cache_dir.as_deref(),
@@ -1103,9 +1090,11 @@ impl<T: Transport> Client<T> {
             }
         }
         self.report("loading", "engine", None, Some(&state));
-        let session = crate::session_contract::SessionContract::parse(
+        let host_parallax = orin.as_ref().and_then(|pick| pick.host_parallax);
+        let session = crate::session_contract::SessionContract::parse_with_parallax(
             state["spec"].clone(),
             self.transport.version(),
+            host_parallax,
         )?;
         if self.transport.version() == wire::Version::V2
             && crate::jetson_pick::supports_v2(&session.spec)
@@ -1142,7 +1131,7 @@ impl<T: Transport> Client<T> {
         if selected == fallback.sha256 && session.spec != fallback {
             return Err(Error::Contract("source Cinque v2 model contract changed"));
         }
-        if ours.is_some() {
+        if orin.is_some() {
             // Loaded now at our request; the hello still names the old one.
             hello["loaded"] = json!(selected);
         }
@@ -1187,22 +1176,32 @@ impl<T: Transport> Client<T> {
                 .take(200)
                 .collect(),
         );
-        let output_count = session.spec.output_count()?;
+        let output_count = session.output_count()?;
         let has_noo_aux = session.spec.output_slices.contains_key("noo_aux");
         let ready_sha = session.spec.sha256.clone();
-        let packed = vec![0.; session.packed_count()];
+        let packed = session.resting_packed()?;
         self.session = Some(session);
         self.ready = true;
         let warped = vec![0; contract::WARPED_BYTES];
         self.report("loading", "warmup", None, Some(&state));
-        for frame in 0..10 {
-            self.infer_inner(
-                frame,
-                &warped,
-                &packed,
-                Deadline::after(Duration::from_secs(3))?,
-                true,
-            )?;
+        if let Some(mode) = host_parallax {
+            let predictions = self.warm_parallax(mode)?;
+            crate::diag::log(
+                cache_dir.as_deref(),
+                format!(
+                    "warm_parallax complete: mode={mode:?} frames=36 predictions={predictions}"
+                ),
+            );
+        } else {
+            for frame in 0..10 {
+                self.infer_inner(
+                    frame,
+                    &warped,
+                    &packed,
+                    Deadline::after(Duration::from_secs(3))?,
+                    true,
+                )?;
+            }
         }
         // Held until the device is parked; see idle_inner.
         self.app_request_pending = follows_app;
@@ -1313,6 +1312,64 @@ impl<T: Transport> Client<T> {
         identity.insert("runtime_version".to_owned(), "1.22.0".to_owned());
         Ok(identity)
     }
+    /// Upstream `noo_v8.py::warm_parallax`: exercise V4.2.2 before serving IPC
+    /// with 36 contiguous synthetic frames and confirm the reset frame clears it.
+    fn warm_parallax(&mut self, mode: crate::parallax_wire::Mode) -> Result<u32, Error> {
+        let warped = vec![0u8; contract::WARPED_BYTES];
+        let mut packed = vec![0.0f32; mode.ipc_packed_floats()];
+        let strips = vec![0u8; crate::parallax_wire::SIDE_BYTES];
+        packed[8] = 1.0;
+        packed[9] = 0.0;
+        packed[10] = 0.48;
+        packed[11] = 0.375;
+        let mut predictions = 0u32;
+        for frame in 0u32..36 {
+            let sample = crate::parallax_wire::MotionSample {
+                mode: 2,
+                speed: 6.0,
+                curvature: 0.0,
+                left_blinker: false,
+                right_blinker: false,
+                left_blindspot: false,
+                right_blindspot: false,
+                frame_id: frame,
+                eof: 1_000_000_000 + 50_000_000 * u64::from(frame),
+            };
+            crate::parallax_wire::encode_motion(
+                &mut packed[crate::parallax_wire::BASE_SCALARS..],
+                &sample,
+                Some(&strips),
+                None,
+            )?;
+            let reply = self.infer_inner(
+                frame,
+                &warped,
+                &packed,
+                Deadline::after(Duration::from_secs(3))?,
+                frame == 0,
+            )?;
+            if reply[crate::parallax_wire::PREFIX] == 2.0 {
+                predictions += 1;
+            }
+        }
+        packed.fill(0.0);
+        let cleared = self.infer_inner(
+            36,
+            &warped,
+            &packed,
+            Deadline::after(Duration::from_secs(3))?,
+            true,
+        )?;
+        if cleared[crate::parallax_wire::PREFIX..]
+            .iter()
+            .any(|&value| value != 0.0)
+        {
+            return Err(Error::Peer(
+                "Parallax warmup did not clear its prediction".into(),
+            ));
+        }
+        Ok(predictions)
+    }
     fn infer_inner(
         &mut self,
         frame: u32,
@@ -1336,51 +1393,98 @@ impl<T: Transport> Client<T> {
         if want_state {
             self.telemetry_at = crate::now_ns().saturating_add(1_000_000_000);
         }
-        let v2_map = self.transport.version() == wire::Version::V2
-            && self.session_contract().spec.navigation();
-        let map = if v2_map {
-            // The Jetson v2 codec expects the image on every inference.
-            openpilot_mapsd::output::changed_image(&mut None, crate::now_ns())
-        } else if self.session_contract().spec.navigation() {
-            if reset {
-                self.map_sent = None; // RESET_QUEUES clears the server's map
-            }
-            openpilot_mapsd::output::changed_image(&mut self.map_sent, crate::now_ns())
-        } else {
-            None
-        };
-        // A stateful graph's hidden_state never feeds back from the comma: ask
-        // the server to leave it out (64 KB a frame) and zero-fill it below.
-        let omitted = self.omitted_hidden();
-        let flags = u32::from(reset)
-            | if self.transport.version() == wire::Version::V3 && omitted.is_none() {
-                4
+        let host_parallax = self.session_contract().host_parallax;
+        let (seq, map_sent, omitted) = if let Some(mode) = host_parallax {
+            // Upstream parallax_wire v2: never set NAV_MAP_FLAG (8) or WANT_HIDDEN (4).
+            let flags = u32::from(reset) | if want_state { 2 } else { 0 };
+            let (route_id, live_map) = if mode.is_noo_v8() {
+                let route_id = crate::parallax_wire::decode_route_id(packed)?;
+                let map = if route_id != 0 {
+                    openpilot_mapsd::output::live_image_for_route(route_id, crate::now_ns())
+                } else {
+                    None
+                };
+                (route_id, map)
             } else {
-                0
-            }
-            | if want_state { 2 } else { 0 }
-            | if map.is_some() { NAV_MAP_FLAG } else { 0 };
-        let map_sent = map.is_some();
-        let image = map.as_deref().unwrap_or_default();
-        // The v2 codec expects compact map pixels before the navigation vector.
-        let (controls, navigation) = if v2_map && map_sent {
-            packed.split_at(12)
+                (0, None)
+            };
+            // Keep expand_noo's invariant: route != 0 iff 65536 map bytes follow.
+            let clear_route = route_id != 0 && live_map.is_none();
+            let image = live_map.as_deref().unwrap_or_default();
+            let map_sent = !image.is_empty();
+            let route_start =
+                crate::parallax_wire::BASE_SCALARS + crate::parallax_wire::ROUTE_OFFSET;
+            let size = 8 + warped.len() + std::mem::size_of_val(packed) + image.len();
+            let seq = self.send_with(8, size, deadline, |bytes| {
+                bytes.extend(frame.to_le_bytes());
+                bytes.extend(flags.to_le_bytes());
+                bytes.extend_from_slice(warped);
+                if clear_route {
+                    for value in &packed[..route_start] {
+                        bytes.extend(value.to_le_bytes());
+                    }
+                    for _ in 0..4 {
+                        bytes.extend(0.0f32.to_le_bytes());
+                    }
+                    for value in &packed[route_start + 4..] {
+                        bytes.extend(value.to_le_bytes());
+                    }
+                } else {
+                    for value in packed {
+                        bytes.extend(value.to_le_bytes());
+                    }
+                }
+                bytes.extend_from_slice(image);
+            })?;
+            (seq, map_sent, None)
         } else {
-            (packed, &packed[..0])
+            let v2_map = self.transport.version() == wire::Version::V2
+                && self.session_contract().spec.navigation();
+            let map = if v2_map {
+                // The Jetson v2 codec expects the image on every inference.
+                openpilot_mapsd::output::changed_image(&mut None, crate::now_ns())
+            } else if self.session_contract().spec.navigation() {
+                if reset {
+                    self.map_sent = None; // RESET_QUEUES clears the server's map
+                }
+                openpilot_mapsd::output::changed_image(&mut self.map_sent, crate::now_ns())
+            } else {
+                None
+            };
+            // A stateful graph's hidden_state never feeds back from the comma: ask
+            // the server to leave it out (64 KB a frame) and zero-fill it below.
+            let omitted = self.omitted_hidden();
+            let flags = u32::from(reset)
+                | if self.transport.version() == wire::Version::V3 && omitted.is_none() {
+                    4
+                } else {
+                    0
+                }
+                | if want_state { 2 } else { 0 }
+                | if map.is_some() { NAV_MAP_FLAG } else { 0 };
+            let map_sent = map.is_some();
+            let image = map.as_deref().unwrap_or_default();
+            // The v2 codec expects compact map pixels before the navigation vector.
+            let (controls, navigation) = if v2_map && map_sent {
+                packed.split_at(12)
+            } else {
+                (packed, &packed[..0])
+            };
+            let size = 8 + warped.len() + std::mem::size_of_val(packed) + image.len();
+            let seq = self.send_with(8, size, deadline, |bytes| {
+                bytes.extend(frame.to_le_bytes());
+                bytes.extend(flags.to_le_bytes());
+                bytes.extend_from_slice(warped);
+                for value in controls {
+                    bytes.extend(value.to_le_bytes());
+                }
+                bytes.extend_from_slice(image);
+                for value in navigation {
+                    bytes.extend(value.to_le_bytes());
+                }
+            })?;
+            (seq, map_sent, omitted)
         };
-        let size = 8 + warped.len() + std::mem::size_of_val(packed) + image.len();
-        let seq = self.send_with(8, size, deadline, |bytes| {
-            bytes.extend(frame.to_le_bytes());
-            bytes.extend(flags.to_le_bytes());
-            bytes.extend_from_slice(warped);
-            for value in controls {
-                bytes.extend(value.to_le_bytes());
-            }
-            bytes.extend_from_slice(image);
-            for value in navigation {
-                bytes.extend(value.to_le_bytes());
-            }
-        })?;
         let sent_at = std::time::Instant::now();
         if self.phase_enabled {
             self.phase.sent(self.source_sof);
@@ -1394,7 +1498,7 @@ impl<T: Transport> Client<T> {
             }
         }
         let response = self.expect(9, seq, deadline)?;
-        let full = self.session_contract().spec.output_count()?;
+        let full = self.session_contract().output_count()?;
         let omitted_len = omitted.map_or(0, |[start, stop]| stop - start);
         let end = 20 + (full - omitted_len) * 4;
         if response.payload.len() < 20 {
@@ -1472,7 +1576,7 @@ impl<T: Transport> Backend for Client<T> {
         if now >= self.pick_checked_at {
             self.pick_checked_at = now.saturating_add(1_000_000_000);
             if self.picked_in_park() {
-                return Err(Error::Contract("model picked on the comma"));
+                return Err(Error::Contract("Orin model picked on the comma"));
             }
         }
         self.pump_aux()
@@ -2088,7 +2192,7 @@ mod tests {
         assert_eq!(&payload[navigation..navigation + 4], &3.0_f32.to_le_bytes());
     }
     #[test]
-    fn comma_pick_that_wins_is_requested_downloaded_and_uploaded() {
+    fn an_orin_pick_the_jetson_lacks_is_downloaded_and_uploaded() {
         let cache = tempfile::tempdir().unwrap();
         let data = b"carrot-n16-onnx-fixture";
         let mut spec =
@@ -2100,88 +2204,68 @@ mod tests {
         spec.nbytes = data.len() as u64;
         // A verified copy is cached already, so no network is touched.
         std::fs::write(cache.path().join(format!("{}.onnx", spec.sha256)), data).unwrap();
-        let pick = crate::app_pick::AppPick {
+        let pick = crate::jetson_pick::Pick {
             model: "n16".into(),
             name: "N16 Nav".into(),
             url: "https://invalid.example/big_driving_supercombo.onnx".into(),
-            at: 1_700_000_000.,
             spec: spec.clone(),
+            host_parallax: None,
         };
-        crate::app_pick::write(cache.path(), &pick).unwrap();
-        let legacy: Value = serde_json::from_str(crate::model_spec::LEGACY_JSON).unwrap();
-        // The App runs Cinque v2 and answers with our pick as the newer one.
-        let hello = json!({"protocol":3,"backend":"ort","device":"coreml-Apple M4","runtime_version":"1.22.0","loaded":legacy["sha256"],"pick":{"sha256":spec.sha256,"by":"comma"},"telemetry":{"device_model":"Mac","android_api":"none","backend_requested":"coreml","app_version":"test"}});
-        let wire_spec = serde_json::to_value(&spec).unwrap();
-        let mut replies: VecDeque<Message> = vec![
-            json_reply(2, 1, hello),
-            json_reply(4, 2, json!({"state":"need_upload","sha256":spec.sha256})),
+        let replies = [
             json_reply(
                 4,
-                3,
+                1,
                 json!({"state":"need_upload","sha256":spec.sha256,"chunk":8}),
             ),
-            // chunks go out as 4, 5, 6 with no answer; UPLOAD_DONE is 7
-            json_reply(
-                4,
-                7,
-                json!({"state":"ready","sha256":spec.sha256,"spec":wire_spec}),
-            ),
-        ]
-        .into();
-        let mut count = spec.output_count().unwrap();
-        if spec.stateful() {
-            let [start, end] = spec.range("hidden_state").unwrap();
-            count -= end - start;
-        }
-        for frame in 0..10 {
-            replies.push_back(reply(8 + frame, frame, 0, &vec![0.; count]));
-        }
+            // chunks go out as 2, 3, 4 with no answer; UPLOAD_DONE is 5
+            json_reply(4, 5, json!({"state":"ready","sha256":spec.sha256})),
+        ];
         let mut client = Client::app(
             AppWire {
-                version: wire::Version::V3,
-                replies,
+                version: wire::Version::V2,
+                replies: replies.into(),
                 sent: Vec::new(),
                 closed: false,
             },
             cache.path().to_owned(),
         );
         client.app.as_mut().unwrap().parked = std::sync::Arc::new(|| true);
-        let identity = client.connect().unwrap();
-        assert_eq!(identity["artifact_sha256"], spec.sha256);
-        let sent: Vec<(Header, Vec<u8>)> = client
+        let state = client.upload_picked_model(&pick).unwrap();
+        assert_eq!(state["state"], "ready");
+        let uploaded: Vec<u8> = client
             .transport
             .sent
             .iter()
-            .map(|bytes| {
+            .filter_map(|bytes| {
                 let header =
-                    Header::decode_version(bytes[..32].try_into().unwrap(), wire::Version::V3)
+                    Header::decode_version(bytes[..32].try_into().unwrap(), wire::Version::V2)
                         .unwrap();
-                let length = header.length as usize;
-                (header, bytes[32..32 + length].to_vec())
+                // The USB transport pads transfers after the declared payload.
+                (header.kind == 5).then(|| &bytes[40..32 + header.length as usize])
             })
-            .collect();
-        let first: Value = serde_json::from_slice(&sent[0].1).unwrap();
-        assert_eq!(first["client"]["pick"]["ref"], "n16");
-        assert_eq!(first["client"]["pick"]["sha256"], spec.sha256);
-        let request: Value = serde_json::from_slice(&sent[1].1).unwrap();
-        assert_eq!(sent[1].0.kind, 3);
-        assert_eq!(request["sha256"], spec.sha256);
-        assert_eq!(request["nbytes"], spec.nbytes);
-        let uploaded: Vec<u8> = sent
-            .iter()
-            .filter(|(header, _)| header.kind == 5)
-            .flat_map(|(_, payload)| payload[8..].to_vec())
+            .flatten()
+            .copied()
             .collect();
         assert_eq!(uploaded, data);
-        // The App keeps its own copy now.
+        // The Jetson keeps its own copy now.
         assert!(!cache.path().join(format!("{}.onnx", spec.sha256)).exists());
-        assert_eq!(
-            crate::selection::approved(cache.path())
-                .unwrap()
-                .unwrap()
-                .sha256,
-            spec.sha256
-        );
+    }
+    #[test]
+    fn an_app_keeps_its_own_model_whatever_was_picked_on_the_comma() {
+        let cache = tempfile::tempdir().unwrap();
+        // The file a build that still sent the library's model left behind.
+        std::fs::write(cache.path().join("app-pick.json"), b"{\"model\":\"n16\"}").unwrap();
+        let spec: Value = serde_json::from_str(crate::model_spec::LEGACY_JSON).unwrap();
+        let mut client = Client::app(app_wire(&spec, 3), cache.path().to_owned());
+        client.app.as_mut().unwrap().parked = std::sync::Arc::new(|| true);
+        let identity = client.connect().unwrap();
+        assert_eq!(identity["artifact_sha256"], spec["sha256"]);
+        let hello = &client.transport.sent[0];
+        let header =
+            Header::decode_version(hello[..32].try_into().unwrap(), wire::Version::V3).unwrap();
+        let hello: Value = serde_json::from_slice(&hello[32..32 + header.length as usize]).unwrap();
+        assert_eq!(hello["client"]["name"], "jetlinkd-rs");
+        assert!(hello["client"].get("pick").is_none());
     }
     #[test]
     fn app_request_release_checks_fresh_loaded_identity() {
@@ -2552,5 +2636,193 @@ mod tests {
             snapshot["telemetry"]["carrot_health"]["addresses"][0]["address"],
             "192.168.1.50"
         );
+    }
+
+    #[test]
+    fn springbock_noo_v8_boot_gate_sends_signed_noo_release() {
+        let cache = tempfile::tempdir().unwrap();
+        crate::jetson_pick::save(cache.path(), "springbock-noo-v8").unwrap();
+        let boot_hello = json!({
+            "protocol": 2,
+            "carrot_host": "jetson",
+            "carrot_boot_update_v1": true,
+            "engine_state": "none",
+            "loaded": null,
+        });
+        let wire = AppWire {
+            version: wire::Version::V2,
+            replies: [
+                json_reply(2, 1, boot_hello),
+                json_reply(13, 3, json!({"carrot_update": {"state": "ready"}})),
+            ]
+            .into(),
+            sent: vec![],
+            closed: false,
+        };
+        let mut client = Client::app(wire, cache.path().to_owned());
+        let err = client.connect().unwrap_err();
+        assert!(matches!(err, Error::Closed), "{err}");
+        // Frame 0: HELLO_REQ offering NOO_CAPABILITY; Frame 1: 0x4003 signed noo-release.json.
+        let h0 = wire::Header::decode_version(
+            client.transport.sent[0][..32].try_into().unwrap(),
+            wire::Version::V2,
+        )
+        .unwrap();
+        assert_eq!(h0.kind, 1);
+        let hello_req: Value =
+            serde_json::from_slice(&client.transport.sent[0][32..32 + h0.length as usize]).unwrap();
+        assert_eq!(
+            hello_req["client"][crate::parallax_wire::NOO_CAPABILITY],
+            crate::parallax_wire::SPEC_SHA
+        );
+        let h1 = wire::Header::decode_version(
+            client.transport.sent[1][..32].try_into().unwrap(),
+            wire::Version::V2,
+        )
+        .unwrap();
+        assert_eq!(h1.kind, 0x4003);
+        let manifest: Value =
+            serde_json::from_slice(&client.transport.sent[1][32..32 + h1.length as usize]).unwrap();
+        assert_eq!(
+            manifest["source_commit"],
+            "6e6512b29fafee21832eb121c8af7d540027a7c2"
+        );
+        assert_eq!(manifest["model"]["sha256"], crate::parallax_wire::MODEL_SHA);
+    }
+
+    #[test]
+    fn springbock_noo_v8_handshake_warmup_ipc_and_mismatch_guard() {
+        let cache = tempfile::tempdir().unwrap();
+        crate::jetson_pick::save(cache.path(), "springbock-noo-v8").unwrap();
+        let pick = crate::jetson_pick::resolve(cache.path()).unwrap().unwrap();
+        let sha = pick.spec.sha256.clone();
+
+        // 1. Host lacking the NOO Parallax capability is refused before ENGINE_REQ.
+        let old_hello = json!({
+            "protocol": 2, "backend": "trt", "device": "NVIDIA Orin",
+            "carrot_host": "jetson", "loaded": sha, "stateful_v2": true,
+            "carrot_nav_u8_v1": true,
+        });
+        let mut old_client = Client::app(
+            AppWire {
+                version: wire::Version::V2,
+                replies: [json_reply(2, 1, old_hello)].into(),
+                sent: vec![],
+                closed: false,
+            },
+            cache.path().to_owned(),
+        );
+        let err = old_client.connect().unwrap_err().to_string();
+        assert!(err.contains("Parallax profile mismatch"), "{err}");
+
+        // 2. Signed NOO host: negotiates capability, runs 36+1 warm_parallax frames,
+        //    and serves compact 2214-float replies over USB + local IPC shared_input.
+        let ok_hello = json!({
+            "protocol": 2, "backend": "trt", "device": "NVIDIA Orin",
+            "carrot_host": "jetson", "loaded": sha, "stateful_v2": true,
+            "carrot_nav_u8_v1": true,
+            crate::parallax_wire::NOO_CAPABILITY: crate::parallax_wire::SPEC_SHA,
+        });
+        let mut wire = AppWire {
+            version: wire::Version::V2,
+            replies: [
+                json_reply(2, 1, ok_hello),
+                json_reply(4, 2, json!({"state":"ready","sha256":sha,"spec":pick.spec})),
+            ]
+            .into(),
+            sent: vec![],
+            closed: false,
+        };
+        let mut warm_reply = vec![0.01f32; crate::parallax_wire::REPLY];
+        warm_reply[crate::parallax_wire::PREFIX] = 2.0;
+        for frame in 0u32..36 {
+            wire.replies
+                .push_back(reply(3 + frame, frame, 0, &warm_reply));
+        }
+        let mut clear_reply = vec![0.01f32; crate::parallax_wire::REPLY];
+        clear_reply[crate::parallax_wire::PREFIX..].fill(0.0);
+        wire.replies.push_back(reply(39, 36, 0, &clear_reply));
+
+        // Live frame reply with Parallax action + scene.
+        let mut live_reply = vec![0.01f32; crate::parallax_wire::REPLY];
+        live_reply[crate::parallax_wire::PREFIX] = 2.0;
+        live_reply[crate::parallax_wire::PREFIX + 1] = -0.5;
+        live_reply[crate::parallax_wire::PREFIX + 2] = 0.015;
+        live_reply[crate::parallax_wire::PREFIX + 3] = 0.0;
+        live_reply[crate::parallax_wire::ACTION_END..crate::parallax_wire::ACTION_END + 5]
+            .copy_from_slice(&[0.0, 6.75, 18.75, 36.75, 60.75]);
+        wire.replies.push_back(reply(40, 100, 0, &live_reply));
+
+        let mut client = Client::app(wire, cache.path().to_owned());
+        client.connect().unwrap();
+        assert_eq!(
+            client.session_contract().host_parallax,
+            Some(crate::parallax_wire::Mode::NooV8)
+        );
+        assert_eq!(
+            client.session_contract().packed_count(),
+            crate::parallax_wire::Mode::NooV8.ipc_packed_floats()
+        );
+        assert_eq!(
+            client.session_contract().output_count().unwrap(),
+            crate::parallax_wire::REPLY
+        );
+        // 1 HELLO + 1 ENGINE_REQ + 36 warm + 1 reset = 39 wire packets.
+        assert_eq!(client.transport.sent.len(), 39);
+
+        // Live inference with route_id=999 (no live map file on disk -> route cleared, 0 map bytes).
+        let warped = vec![0u8; contract::WARPED_BYTES];
+        let mut packed = vec![0.0f32; crate::parallax_wire::Mode::NooV8.ipc_packed_floats()];
+        packed[8] = 1.0;
+        let mut cmd = [0.0f32; crate::parallax_wire::COMMAND_FLOATS];
+        cmd[10] = 1.0;
+        cmd[46] = 0.4;
+        crate::parallax_wire::encode_noo(
+            &mut packed[crate::parallax_wire::BASE_SCALARS..],
+            Some(10.0),
+            999,
+            &cmd,
+        )
+        .unwrap();
+        let out = client
+            .infer(
+                100,
+                &warped,
+                &packed,
+                Deadline::after(Duration::from_secs(1)).unwrap(),
+                true,
+            )
+            .unwrap();
+        assert_eq!(out.len(), crate::parallax_wire::REPLY);
+
+        // Verify exact USB INFER_REQ framing (no NAV_MAP_FLAG, exact compact size, zeroed route).
+        let sent_live = &client.transport.sent[39];
+        let hdr =
+            wire::Header::decode_version(sent_live[..32].try_into().unwrap(), wire::Version::V2)
+                .unwrap();
+        assert_eq!(hdr.kind, 8);
+        let payload = &sent_live[32..32 + hdr.length as usize];
+        let flags = wire::word(payload, 4);
+        assert_eq!(
+            flags & NAV_MAP_FLAG,
+            0,
+            "NOO v8 must never set NAV_MAP_FLAG"
+        );
+        assert_eq!(payload.len(), 8 + contract::WARPED_BYTES + packed.len() * 4);
+        let wire_packed = rpc::decode_floats(&payload[8 + contract::WARPED_BYTES..]).unwrap();
+        assert_eq!(
+            crate::parallax_wire::decode_route_id(&wire_packed).unwrap(),
+            0,
+            "missing live map must zero route limbs to match expand_noo"
+        );
+
+        // Verify local IPC + Adapter::for_session end-to-end with the compact 2214 reply.
+        let mut adapter = crate::adapter::Adapter::for_session(client.session_contract()).unwrap();
+        let _pred = adapter
+            .parse(&out, Deadline::after(Duration::from_secs(1)).unwrap())
+            .unwrap();
+        let (action, scene) = crate::parallax_wire::parse_reply(&out).unwrap();
+        assert_eq!(action.unwrap().actual_mode, 2);
+        assert_eq!(scene.unwrap().x, [0.0, 6.75, 18.75, 36.75, 60.75]);
     }
 }

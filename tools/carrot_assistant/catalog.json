@@ -499,11 +499,9 @@
             "ShowDebugUI",
             "ShowTpms",
             "ShowDateTime",
-            "ShowPathEnd",
             "ShowDeviceState",
             "ShowLaneInfo",
             "ShowRadarInfo",
-            "ShowRouteInfo",
             "ShowPlotMode"
           ]
         },
@@ -621,16 +619,6 @@
           "zh": "摄像头",
           "params": [
             "UseWideCamera"
-          ]
-        },
-        {
-          "id": "SYS_NET",
-          "ko": "네트워크·지도",
-          "en": "Network & Map",
-          "zh": "网络与地图",
-          "params": [
-            "HotspotOnBoot",
-            "MapboxStyle"
           ]
         },
         {
@@ -2055,22 +2043,6 @@
     },
     {
       "group": "시작",
-      "name": "MapboxStyle",
-      "title": "맵박스 스타일",
-      "descr": "0: 기본 배경\n 1: 어두운 배경\n 2: 위성 지도",
-      "egroup": "START",
-      "etitle": "MapboxStyle",
-      "edescr": "0: Default Background, 1: Dark Background, 2: Satellite Map",
-      "cgroup": "启动设置",
-      "ctitle": "Mapbox 样式",
-      "cdescr": "0: 默认背景, 1: 深色背景, 2: 卫星地图",
-      "min": 0,
-      "max": 2,
-      "default": 0,
-      "unit": 1
-    },
-    {
-      "group": "시작",
       "name": "DisableMinSteerSpeed",
       "title": "저속조향제한해제",
       "descr": "저속조향이 안되는 차량 제한해제(SMDPS장착차량): 1",
@@ -2368,22 +2340,6 @@
     },
     {
       "group": "화면",
-      "name": "ShowPathEnd",
-      "title": "패스끝표시",
-      "descr": "",
-      "egroup": "DISP",
-      "etitle": "Show Path End",
-      "edescr": "",
-      "cgroup": "显示设置",
-      "ctitle": "显示路径终点",
-      "cdescr": "",
-      "min": 0,
-      "max": 1,
-      "default": 1,
-      "unit": 1
-    },
-    {
-      "group": "화면",
       "name": "ShowDeviceState",
       "title": "디바이스정보 표시",
       "descr": "",
@@ -2427,22 +2383,6 @@
       "cdescr": "0: 无, 1: 显示, 2: + 相对位置, 3: 停止的障碍物",
       "min": 0,
       "max": 3,
-      "default": 0,
-      "unit": 1
-    },
-    {
-      "group": "화면",
-      "name": "ShowRouteInfo",
-      "title": "경로AR표시(0)",
-      "descr": "APN 연결시에만 작동합니다.\n 0: 안함\n 1: 표시함",
-      "egroup": "DISP",
-      "etitle": "Show Route Info",
-      "edescr": "Operates only when connected to APN. 0: Off, 1: On",
-      "cgroup": "显示设置",
-      "ctitle": "显示路线信息",
-      "cdescr": "仅在连接 APN 时运行。0: 关闭, 1: 开启",
-      "min": 0,
-      "max": 1,
       "default": 0,
       "unit": 1
     },
@@ -3144,22 +3084,6 @@
       "cdescr": "1: 开启角雷达, 2: CCNC 车辆的切入检测",
       "min": 0,
       "max": 2,
-      "default": 0,
-      "unit": 1
-    },
-    {
-      "group": "시작",
-      "name": "HotspotOnBoot",
-      "title": "부팅시 핫스팟켜기",
-      "descr": "COMMA에 USIM을 장착한경우 핫스팟을 자동으로 켜주는 기능",
-      "egroup": "START",
-      "etitle": "Enable HotSpot(0)",
-      "edescr": "Feature to automatically enable hotspot when a USIM is inserted in COMMA",
-      "cgroup": "启动设置",
-      "ctitle": "开启热点 (0)",
-      "cdescr": "在 COMMA 中插入 USIM 卡时自动开启热点的功能",
-      "min": 0,
-      "max": 1,
       "default": 0,
       "unit": 1
     },
@@ -4204,15 +4128,15 @@
       "group": "감속제어",
       "name": "TurnSpeedControlMode",
       "title": "턴속도제어방법",
-      "descr": "0: 속도제어안함\n 1: 비젼\n 2: 비젼+경로(TBT)\n 3: 경로(항상)",
+      "descr": "0: 속도제어안함\n 1: 비젼\n 2: 비젼+경로(TBT)\n 3: 비젼+경로(항상)\n 4: 경로만(항상)",
       "egroup": "SPEED",
       "etitle": "TurnSpeedControlMode",
-      "edescr": "0:not use, 1:vision, 2:vision+route, 3:route(always)",
+      "edescr": "0:not use, 1:vision, 2:vision+route(TBT), 3:vision+route(always), 4:route only(always)",
       "cgroup": "速度控制",
       "ctitle": "转向速度控制模式",
-      "cdescr": "0: 不使用, 1: 视觉, 2: 视觉 + 路线, 3: 路线 (始终)",
+      "cdescr": "0: 不使用, 1: 视觉, 2: 视觉 + 路线(TBT), 3: 视觉 + 路线 (始终), 4: 仅路线 (始终)",
       "min": 0,
-      "max": 3,
+      "max": 4,
       "default": 1,
       "unit": 1
     },

@@ -1,8 +1,8 @@
-//! Typed cereal extraction from the final-source 30-service SubMaster boundary.
+//! Typed cereal extraction from the final-source 31-service SubMaster boundary.
 use super::{ControlState, Input, Panda};
 use crate::Error;
 use openpilot_messaging::state::State;
-pub const SERVICES: [&str; 30] = [
+pub const SERVICES: [&str; 32] = [
     "modelV2",
     "controlsState",
     "onroadEvents",
@@ -33,6 +33,9 @@ pub const SERVICES: [&str; 30] = [
     "lateralPlan",
     "customReservedRawData0",
     "customReservedRawData1",
+    // The map panel's heading (onroad/nav_map.rs).
+    "livePose",
+    "obdData",
 ];
 #[derive(Clone, Copy)]
 pub struct Clock {
@@ -203,6 +206,12 @@ reader!(
     openpilot_cereal::custom_capnp::carrot_man::Reader<'_>
 );
 reader!(
+    live_pose,
+    "livePose",
+    LivePose,
+    openpilot_cereal::log_capnp::live_pose::Reader<'_>
+);
+reader!(
     carrot_navi,
     "carrotNavi",
     CarrotNavi,
@@ -237,4 +246,10 @@ reader!(
     "lateralPlan",
     LateralPlan,
     openpilot_cereal::log_capnp::lateral_plan::Reader<'_>
+);
+reader!(
+    obd_data,
+    "obdData",
+    ObdData,
+    openpilot_cereal::custom_capnp::obd_data::Reader<'_>
 );

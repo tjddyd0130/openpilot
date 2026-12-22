@@ -1,9 +1,9 @@
 use super::{
     flags as f,
-    parser_inputs::Channel,
+    parser_inputs::{Channel, Inputs},
     state::State,
     state_fields::{self, float32, int16},
-    wire::get,
+    wire::{get, Values},
     Error,
 };
 use num_traits::ToPrimitive;
@@ -11,6 +11,15 @@ use openpilot_cereal::car_capnp::car_state::{self, GearShifter};
 
 pub(super) fn pt(state: &mut State, input: (&str, &str), now: u64) -> Result<f64, Error> {
     state.inputs.signal(Channel::Pt, input.0, input.1, now)
+}
+
+/// joongyu01 carstate.py paddlePause: under a held paddle (+0.3 s bridge)
+/// the camera SCC message goes out with ACCMode 0 and the car brakes on
+/// regen, so our accel is not applied; controlsd runs LoC off meanwhile.
+/// Moving only: at a standstill LoC is in stopping and must keep the
+/// stop-lead filter and StopReq it has there.
+fn paddle_pause(flags: u32, paddle_hold: u8, standstill: bool) -> bool {
+    flags & f::CAMERA_SCC != 0 && paddle_hold > 0 && !standstill
 }
 
 pub fn update(state: &mut State, mut ret: car_state::Builder<'_>, now: u64) -> Result<(), Error> {
@@ -238,6 +247,11 @@ pub fn update(state: &mut State, mut ret: car_state::Builder<'_>, now: u64) -> R
     let previous_main = super::fd_buttons::main(state, now)?;
     super::fd_cruise::update(state, ret.reborrow(), now)?;
     super::fd_corner::update(state, ret.reborrow())?;
+    super::lane_hold::update(state, ret.reborrow())?;
+    super::motorway::update(state, ret.reborrow())?;
+    ret.set_cluster_speed_limit(float32(super::lane_hold::cluster_speed_limit(
+        state, latest,
+    )?)?);
     let mut camera = false;
     if let Some(data) = state.inputs.captured("hda_info_4a3")? {
         let mut limit = get(&data, "SPEED_LIMIT")?;
@@ -247,11 +261,30 @@ pub fn update(state: &mut State, mut ret: car_state::Builder<'_>, now: u64) -> R
         ret.set_speed_limit(float32(if limit < 255. { limit } else { 0. })?);
         camera = get(&data, "MapSource")?.trunc() == 2.;
         if state.time_zone.is_none() {
-            let zone = super::local_time::country_zone(
-                get(&data, "CountryCode")?.to_i32().ok_or(Error::Numeric)?,
-            );
-            state.time_zone = Some(zone);
-            state.zone = Some(super::local_time::Zone::load(zone)?);
+            if let Some(zone) = hda_zone(&state.inputs, &data)? {
+                state.time_zone = Some(zone);
+                state.zone = Some(super::local_time::Zone::load(zone)?);
+            }
+        }
+    }
+    if state.config.candidate == super::parser_inputs::GV80_PE
+        && state.metric
+        && ret.reborrow_as_reader().get_speed_limit() == 0.
+        && state.inputs.message_fresh(
+            Channel::Alt,
+            "CANFD_NAVI_STATUS_380",
+            24,
+            now,
+            1_000_000_000,
+        )
+    {
+        // carrot-wip da550a805: A-CAN 0x380 byte 12 carries the cluster speed
+        // limit (km/h) when 0x4A3 reports 0.
+        if let Some(data) = state.inputs.captured("navi_status_380")? {
+            let limit = get(&data, "SPEED_LIMIT")?;
+            if limit > 0. && limit < 255. {
+                ret.set_speed_limit(float32(limit)?);
+            }
         }
     }
     if state.navigation.wrapped {
@@ -274,7 +307,11 @@ pub fn update(state: &mut State, mut ret: car_state::Builder<'_>, now: u64) -> R
         // carrot 51058773: GV80 GEAR_ALT holds a step only while in Drive.
         let drive = ret.reborrow_as_reader().get_gear_shifter()? == GearShifter::Drive;
         ret.set_gear_step(
-            if state.config.candidate == "GENESIS_GV80" && !(drive && (1..=8).contains(&step)) {
+            if matches!(
+                state.config.candidate.as_str(),
+                "GENESIS_GV80" | super::parser_inputs::GV80_PE
+            ) && !(drive && (1..=8).contains(&step))
+            {
                 0
             } else {
                 step
@@ -325,12 +362,37 @@ pub fn update(state: &mut State, mut ret: car_state::Builder<'_>, now: u64) -> R
     let speed = pt(state, ("CRUISE_BUTTONS_ALT", "CLU_SPEED"), now)? / 3.6;
     state_fields::cluster_speed(state, ret.reborrow(), speed)?;
     let events = super::fd_buttons::events(state, previous_main, now)?;
+    let standstill = ret.reborrow_as_reader().get_standstill();
+    ret.set_paddle_pause(paddle_pause(flags, state.paddle_hold, standstill));
     let accel_rising = events
         .iter()
         .any(|(pressed, kind)| *pressed && *kind == car_state::button_event::Type::AccelCruise);
     super::state_navigation::update(state, ret.reborrow(), camera, true, accel_rising)?;
-    let events = state
-        .navigation_policy
-        .filter_buttons(events, state.navigation_long_press);
+    let events = state.navigation_policy.filter_buttons(events);
     state_fields::button_list(ret, &events)
+}
+
+/// Registered from startup: only a received HDA frame names the country (values start at 0).
+pub(super) fn hda_zone(inputs: &Inputs, data: &Values) -> Result<Option<&'static str>, Error> {
+    if inputs.captured_stamp("hda_info_4a3") == 0 {
+        return Ok(None);
+    }
+    let country = get(data, "CountryCode")?.to_i32().ok_or(Error::Numeric)?;
+    Ok(Some(super::local_time::country_zone(country)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_held_paddle_pauses_long_control_only_while_moving_on_camera_scc() {
+        let camera_scc = f::CANFD | f::CAMERA_SCC;
+        assert!(paddle_pause(camera_scc, 30, false));
+        assert!(paddle_pause(camera_scc, 1, false), "the 0.3 s bridge");
+        // At a stop LoC must stay in stopping and keep StopReq.
+        assert!(!paddle_pause(camera_scc, 30, true));
+        assert!(!paddle_pause(camera_scc, 0, false), "paddle released");
+        assert!(!paddle_pause(f::CANFD, 30, false), "not camera SCC");
+    }
 }

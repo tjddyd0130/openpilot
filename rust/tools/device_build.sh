@@ -142,10 +142,13 @@ clock_floor() {
 }
 clock_floor
 
+# The compile settings and unzstd_stream, shared with the prebuilt build.
+source rust/tools/device_env.sh || fail 'Could not read the build settings'
+
 unpack() {  # bundle destination
   local name=$1 destination=$2
   mkdir -p "$destination" || return 1
-  cat device-inputs/"$name".tar.zst.* | zstd -dc -T0 | tar -x -C "$destination"
+  cat device-inputs/"$name".tar.zst.* | unzstd_stream | tar -x -C "$destination"
 }
 bundle_id() { grep " $1\.tar\.zst\." device-inputs/MANIFEST | sha256sum | cut -d' ' -f1; }
 # The path stays the same across SDK updates so cargo reuses what did not change.
@@ -180,12 +183,22 @@ fi
 if ! git diff --quiet -- panda/board/obj; then
   git checkout -q -- panda/board/obj || true
 fi
+# AGNOS 20.8 dropped libx264, which the bundled libavcodec needs: without it
+# the manager, loggerd, encoderd and webrtc do not start. These are Ubuntu
+# noble's own builds (see rust/runtime-libs/README.md), so 19.8 is unchanged.
+for library in rust/runtime-libs/*.so.*; do
+  [[ -f $library ]] || continue
+  if ! cmp -s "$library" "rust/bin/lib/${library##*/}"; then
+    install -D -m 644 "$library" "rust/bin/lib/${library##*/}" \
+      || fail "Could not install ${library##*/}"
+  fi
+done
 # Downloaded eGPU weights share the installed camera kernels and firmware.
 cp -R device-inputs/usbgpu-models/. rust/bin/usbgpu-assets/models/ \
   || fail 'Could not install eGPU model descriptors'
 # Selectable internal models ship as their own bundles so adding one does not
 # change the large runtime bundle. Optional: CD210 runs if one is missing.
-for internal in cheddar popv2 nd dtr6; do
+for internal in cheddar popv2 nd dtr6 scarab k-model; do
   grep -q " $internal\.tar\.zst\." device-inputs/MANIFEST || continue
   internal_id=$(bundle_id "$internal")
   internal_stamp=rust/bin/.$internal
@@ -215,12 +228,25 @@ if grep -q " recog\.tar\.zst\." device-inputs/MANIFEST; then
     fi
   fi
 fi
+# The NOO traffic light recognizer (NooLightVision) for the Jetlink App: xiaoge
+# sends the road and wide camera tops there. Optional: without it drivingd keeps
+# the NOO model's light.
+if grep -q " tlight\.tar\.zst\." device-inputs/MANIFEST; then
+  tlight_id=$(bundle_id tlight)
+  tlight_stamp=rust/bin/.tlight
+  if [[ ! -f $tlight_stamp || $(<"$tlight_stamp") != "$tlight_id" ]]; then
+    status 'Preparing traffic light model'
+    rm -rf openpilot/selfdrive/carrot/xiaoge/assets/tlight
+    if unpack tlight .; then
+      echo "$tlight_id" > "$tlight_stamp"
+    else
+      rm -rf openpilot/selfdrive/carrot/xiaoge/assets/tlight
+      status 'Traffic light model unavailable; NOO keeps the model light'
+    fi
+  fi
+fi
 
-export PATH="$sdk/rust/bin:$sdk/capnp/usr/bin:$PATH"
-export CARGO_HOME=$store/cargo-home CARGO_TARGET_DIR=$store/target CARGO_INCREMENTAL=0
-export CARGO_PROFILE_RELEASE_LTO=false CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 CARGO_PROFILE_RELEASE_DEBUG=0
-export OPENPILOT_BUILD_STORE=$store
-export CC=/usr/bin/gcc CXX=$root/rust/tools/device_cxx.sh AR=/usr/bin/ar RANLIB=/usr/bin/ranlib
+device_env "$root" "$sdk" "$store"
 # Isolated CPUs (isolcpus) take no compile unless one is pinned there.
 pinned=
 if [[ -f /AGNOS ]]; then
@@ -242,21 +268,6 @@ if [[ -n $pinned ]]; then
   export DEVICE_BUILD_PINNED_CORES=$pinned RUSTC_WRAPPER=$root/rust/tools/device_rustc.sh
   status "Using isolated CPUs $pinned for compiles"
 fi
-# Collect more often; generated code does not change.
-export CXXFLAGS='--param ggc-min-expand=20 --param ggc-min-heapsize=32768'
-export HOST_CC=$CC HOST_CXX=$CXX HOST_AR=$AR HOST_RANLIB=$RANLIB
-export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=/usr/bin/aarch64-linux-gnu-gcc-13
-export LIBCLANG_PATH=/usr/lib/llvm-18/lib OPENPILOT_CAPNP=$sdk/capnp/usr/bin/capnp
-export FFMPEG_DIR=$sdk/ffmpeg STARTUP_UI_RAYLIB_ROOT=$sdk/raylib OPENPILOT_ORT_ROOT=$sdk/ort
-export ENCODER_LIBYUV_LIB=$sdk/libyuv/lib LOCATIOND_EIGEN_INCLUDE=$sdk/eigen PARAMSD_EIGEN_INCLUDE=$sdk/eigen
-export OPENPILOT_OPENCV_ROOT=$sdk/opencv OPENPILOT_WEBCAM_OPENCV_ROOT=$sdk/opencv
-link_dirs=("$sdk/capnp/usr/lib/aarch64-linux-gnu" "$sdk/ffmpeg/lib" "$sdk/opencv/install/lib")
-LD_LIBRARY_PATH="$(IFS=:; echo "${link_dirs[*]}"):$LD_LIBRARY_PATH"
-RUSTFLAGS=
-for directory in "${link_dirs[@]}"; do
-  RUSTFLAGS+=" -C link-arg=-Wl,-rpath-link,$directory"
-done
-export RUSTFLAGS
 
 # A power cut while a compile writes its library leaves a zero-length file that
 # cargo still trusts, and every later build fails on it ("memory map must have
@@ -275,16 +286,7 @@ if [[ -d $deps ]]; then
   done < <(find "$deps" -maxdepth 1 -type f -size 0 ! -name '*.d' -print0)
 fi
 
-mapfile -t arguments < <(python3 -I -c '
-import json
-args = json.load(open("rust/ci/runtime/build-args.json"))
-for i, value in enumerate(args):
-  if value in ("--bin", "-p"):
-    if args[i + 1] not in ("openpilot-runtime-install", "openpilot-runtime-installer"):
-      print(value); print(args[i + 1])
-  elif value == "--features":
-    print(value); print(args[i + 1])
-')
+mapfile -t arguments < <(device_arguments "$root")
 binaries=()
 for ((i = 0; i < ${#arguments[@]}; i++)); do
   [[ ${arguments[i]} == --bin ]] && binaries+=("${arguments[i + 1]}")
@@ -307,11 +309,7 @@ compile() {
     esac
   done < <(
     echo 1000 > /proc/self/oom_score_adj
-    exec taskset -c 0-7 cargo --config 'source.crates-io.replace-with="device-vendor"' \
-      --config "source.device-vendor.directory=\"$sdk/vendor\"" \
-      build --manifest-path rust/Cargo.toml --locked --offline --release \
-      --message-format=json-render-diagnostics \
-      --target aarch64-unknown-linux-gnu -j "$jobs" "${arguments[@]}" 2>&1 > "$store/artifacts.jsonl"
+    exec taskset -c 0-7 "${device_cargo[@]}" -j "$jobs" "${arguments[@]}" 2>&1 > "$store/artifacts.jsonl"
     )
   wait $!
   local result=$?
@@ -319,23 +317,131 @@ compile() {
   return $result
 }
 
-built=
-compiled=0
-for jobs in 6 4 3 2; do
-  if compile "$jobs"; then
-    built=1
-    break
-  fi
-  status "Compile stopped with $jobs jobs"
-done
-[[ -n $built ]] || fail 'Compilation failed'
+# The prebuilt runtime (prebuilt.sh): binaries GitHub's arm64 runner compiled
+# for this exact commit with the settings above, fetched by the Git hook right
+# after the update or here. Anything missing or wrong compiles on the device.
+prebuilt_hook() {
+  local hooks name file
+  hooks=$(git rev-parse --git-path hooks) || return 0
+  mkdir -p "$hooks" || return 0
+  for name in post-merge post-checkout; do
+    file=$hooks/$name
+    # A hook someone else wrote stays.
+    [[ ! -e $file ]] || grep -q carrot-prebuilt-prefetch "$file" || continue
+    cat > "$file.tmp" <<'HOOK' && chmod 755 "$file.tmp" && mv "$file.tmp" "$file"
+#!/bin/sh
+# carrot-prebuilt-prefetch, written by rust/tools/device_build.sh: after a pull
+# or branch change, download the new commit's prebuilt runtime while the
+# network is there, so the next start installs it instead of compiling.
+[ "${0##*/}" = post-checkout ] && [ "${3:-1}" != 1 ] && exit 0
+root=$(git rev-parse --show-toplevel 2>/dev/null) || exit 0
+commit=$(git rev-parse HEAD 2>/dev/null) || exit 0
+store=${OPENPILOT_BUILD_STORE:-/data/openpilot-build}
+[ -f "$root/rust/tools/prebuilt.sh" ] && [ -d "$store" ] || exit 0
+setsid nohup nice -n 10 bash "$root/rust/tools/prebuilt.sh" fetch "$root" "$store" "$commit" 120 \
+  < /dev/null >> "$store/prebuilt.log" 2>&1 &
+exit 0
+HOOK
+  done
+}
+# AGNOS 20.8 ships neither GCC nor CMake, so there the prebuilt runtime is the
+# only one that can be installed.
+can_compile=0
+[[ -x /usr/bin/gcc ]] && can_compile=1
 
-status 'Installing'
-output=$store/target/aarch64-unknown-linux-gnu/release
-for binary in "${binaries[@]}"; do
-  cp "$output/$binary" "rust/bin/.$binary.tmp" && mv "rust/bin/.$binary.tmp" "rust/bin/$binary" ||
-    fail "Could not install $binary"
-done
+# A Python carrot branch builds with SCons, which writes these tracked files
+# again, and Git carries them along when the branch is changed. They counted as
+# local source changes: the prebuilt was refused, and a C3X on 20.8 stopped at
+# "Compilation failed" (EV6, 2026-12-20). No binary is built from them, but the
+# car's DBC is read from here, so this commit's own files have to be back. What
+# they replace is kept in STORE/restored-files.diff.
+restore_build_output() {
+  local files=(':(glob)opendbc_repo/opendbc/dbc/*_generated.dbc'
+    ':(glob)openpilot/selfdrive/assets/fonts/*.fnt'
+    ':(glob)openpilot/selfdrive/assets/fonts/*.png')
+  git diff --quiet HEAD -- "${files[@]}" 2>> "$log" && return 0
+  status 'Restoring generated DBC and font files'
+  git diff --binary HEAD -- "${files[@]}" > "$store/restored-files.diff" 2>> "$log"
+  git checkout -q HEAD -- "${files[@]}" 2>> "$log" || status 'Could not restore the generated files'
+}
+
+prebuilt_try() {
+  [[ ${CARROT_PREBUILT:-1} != 0 ]] || return 1
+  local changes code installs=0
+  # Binaries of the commit, not of local edits. The models and the two icons
+  # are LFS files: unpacked, they differ from Git where its LFS filter is not
+  # set up.
+  changes=$(git diff --name-only HEAD -- . ':(exclude)*.onnx' \
+    ':(exclude)openpilot/selfdrive/carrot/web/assets/alert_camera.svg' \
+    ':(exclude)openpilot/selfdrive/carrot/web/assets/alert_police.svg' 2>> "$log") ||
+    changes='unknown (git diff failed)'
+  if [[ -n $changes ]]; then
+    echo "[$(($(uptime_s) - started))s] Changed files: $(head -n 10 <<< "$changes" | paste -sd ' ')" >> "$log"
+    if (( can_compile )); then
+      status 'Local source changes: compiling instead of the prebuilt runtime'
+      return 1
+    fi
+    status 'This OS cannot compile local source changes: using the prebuilt runtime'
+  fi
+  status 'Looking for a prebuilt runtime'
+  while :; do
+    bash rust/tools/prebuilt.sh fetch "$root" "$store" "$head" "${CARROT_PREBUILT_WAIT:-30}" 2>> "$log" |
+      while IFS= read -r line; do status "$line"; done
+    code=${PIPESTATUS[0]}
+    case $code in
+      0)
+        status 'Installing the prebuilt runtime'
+        bash rust/tools/prebuilt.sh install "$root" "$store" "$head" >> "$log" 2>&1 && return 0
+        if (( can_compile || ++installs == 3 )); then
+          status 'Prebuilt runtime did not match; compiling instead'
+          return 1
+        fi
+        ;;
+      3 | 4)
+        (( can_compile )) && return 1
+        # Compiling cannot work here, so wait: a phone's hotspot or the home
+        # Wi-Fi may come up minutes after the start. Port 6999 stays open.
+        if (( code == 3 )); then
+          status 'Waiting for the internet to download this version'
+        else
+          status 'Download interrupted; trying again'
+        fi
+        ;;
+      *) return 1 ;;
+    esac
+    sleep 5
+  done
+}
+
+compiled=0
+restore_build_output
+if prebuilt_try; then
+  result="prebuilt runtime installed for ${head:0:9}"
+else
+  built=
+  for jobs in 6 4 3 2; do
+    if compile "$jobs"; then
+      built=1
+      break
+    fi
+    status "Compile stopped with $jobs jobs"
+    # Fewer jobs help against a full memory, not against a missing compiler.
+    (( can_compile )) || break
+  done
+  if [[ -z $built ]]; then
+    (( can_compile )) || fail 'No prebuilt runtime for this version, and this OS cannot compile it.
+Restart later with internet, or choose another version on port 6999.'
+    fail 'Compilation failed'
+  fi
+
+  status 'Installing'
+  output=$store/target/aarch64-unknown-linux-gnu/release
+  for binary in "${binaries[@]}"; do
+    cp "$output/$binary" "rust/bin/.$binary.tmp" && mv "rust/bin/.$binary.tmp" "rust/bin/$binary" ||
+      fail "Could not install $binary"
+  done
+  result="$compiled crates compiled for ${head:0:9}"
+fi
 install -m 755 rust/tools/device_stage_update.sh rust/bin/openpilot-runtime-install ||
   fail 'Could not install the update helper'
 # card and radarcan read DBCs from the installed companion, which no update
@@ -356,6 +462,7 @@ rm -rf rust/.runtime-packages rust/.runtime-active rust/.runtime-bootstrap \
 echo "$head" > "$stamp"
 # One line the startup report carries (carrot_man appends this log's status
 # lines): an update that kept its build cache compiles only what changed.
-status "Build complete in $(($(uptime_s) - started))s: $compiled crates compiled for ${head:0:9}"
+status "Build complete in $(($(uptime_s) - started))s: $result"
+prebuilt_hook
 # Only this version stays: older build outputs, checkouts and history go.
 bash rust/tools/device_cleanup.sh now "$root" "$store" || status 'Update cleanup failed'
