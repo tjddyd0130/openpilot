@@ -94,6 +94,7 @@ class DesireHelper:
     self.atc_type = ""
     self.atc_active = 0  # 0: 없음, 1: ATC 동작, 2: 충돌
     self.atc_lane_change = False
+    self.waiting_driver_request = False
     self.atc_unverified_lamp = BLINKER_NONE
 
     # auto lane change
@@ -616,6 +617,12 @@ class DesireHelper:
     confirmed_driver = bool(lever or physical_stalk_press or
                             (getattr(carstate, "turnSignalDriverValid", False) and
                              getattr(carstate, "turnSignalDriverDirection", 0) == driver_st))
+    # A tap can finish before the lamp does. Preserve physical driver
+    # ownership for the entire wait, even with matching turn guidance.
+    if prev_lane_change_state != LaneChangeState.preLaneChange:
+      self.waiting_driver_request = False
+    if driver_enabled and (confirmed_driver or self.bluetooth_lane_signal):
+      self.waiting_driver_request = True
     if driver_st != self.atc_unverified_lamp:
       self.atc_unverified_lamp = BLINKER_NONE
     if confirmed_driver:
@@ -770,6 +777,29 @@ class DesireHelper:
       if trailer_maneuver_blocked and new_type in ("lane_change", "turn"):
         new_type = "none"
 
+      # At an explicit turn, an opening can pass the 2.5 m lane gate
+      # before it passes the turn classifier's 4 m gate. Keep waiting for
+      # that classifier instead of latching a new automatic lane change.
+      # Never interrupt a crossing, promote a fork, or reinterpret a lever.
+      turn_distance = getattr(carrotMan, "xDistToTurn", 999.)
+      neutral_lamp = (self.kick_supported and indicator_valid and getattr(carstate, "turnSignalDriverValid", False)
+                      and not carstate.turnSignalDriverDirection and not confirmed_driver)
+      pending_turn = (
+        atc_enabled and not self.waiting_driver_request and (not driver_enabled or neutral_lamp) and
+        not remote and not assistant_direction and
+        not self.carrot_lane_change_count and not self._auto_app_direction and
+        side is not None and self.lane_change_state == LaneChangeState.preLaneChange and
+        self.atc_type == ("turn left" if target_left else "turn right") and 0. <= turn_distance <= 40.
+      )
+      if pending_turn and new_type == "turn":
+        clear = (atc_valid and carstate.canValid and not earlier_exit and not target_bsd and
+                 not getattr(carstate, "leftBlindspotOem" if target_left else "rightBlindspotOem", False) and
+                 not side.side_object_detected and not side.bsd_hold_counter and
+                 not (carstate.steeringPressed and ((carstate.steeringTorque < 0) if target_left else (carstate.steeringTorque > 0))) and
+                 target_front_clear(radarState, left=target_left))
+        if not clear:
+          new_type = "lane_change"
+
       # switching rules
       if self.maneuver_type == "lane_change" and new_type == "turn" and self.lane_change_state not in (
         LaneChangeState.preLaneChange, LaneChangeState.laneChangeStarting
@@ -831,6 +861,12 @@ class DesireHelper:
             # A new lane can trigger ATC, but must pass the current LaneLineCheck policy.
             atc_geometry_release = atc_lane_change_only and auto_lane_change_trigger and side.lane_change_available_geom
             atc_line_release = (atc_driver_confirm or atc_geometry_release) and side_clear_without_line
+            # A fresh opening can also admit a repeat after a confirmed crossing. Keep
+            # dashed confirmation separate and never count a remote command as an opening.
+            atc_repeat_ready = atc_dashed_ready or (
+              atc_geometry_release and atc_inputs_clear and self.carrot_lane_change_count == 0 and
+              side.lane_line_info_mod not in (0, 5)
+            )
 
             # Arm automatic ATC only after this side has actually become the last lane.
             # Keep it latched so a newly appearing lane can start the maneuver later.
@@ -866,7 +902,7 @@ class DesireHelper:
                 elif bsd_active:
                   if torque_applied and (not block_lanechange_bsd):
                     can_start = True
-                elif self.laneChangeNeedTorque > 0 or (self.next_lane_change and not atc_dashed_ready):
+                elif self.laneChangeNeedTorque > 0 or (self.next_lane_change and not atc_repeat_ready):
                   if torque_applied:
                     can_start = True
                 elif driver_enabled and self.atc_unverified_lamp == blinker_state:
@@ -883,6 +919,8 @@ class DesireHelper:
                     # 여기서는 시작 직전 안전성 체크
                     if side.lane_change_available or atc_line_release:
                       can_start = True
+              if pending_turn and not torque_applied:
+                can_start = False
               if can_start and atc_lane_change_only and not torque_applied:
                 oem_bsd = getattr(carstate, "leftBlindspotOem" if target_left else "rightBlindspotOem", False)
                 can_start = not earlier_exit and not oem_bsd
@@ -930,6 +968,9 @@ class DesireHelper:
               # made during finishing (same side as the lamp) is an explicit request and does not.
               self.next_lane_change = not (driver_enabled and self.queued_lane_change == blinker_state)
               self.atc_repeat_crossed = crossed
+              if right_atc_lane_change:
+                # Re-arm only at the new last lane. The previous opening may still be visible.
+                self.auto_lane_change_enable = False
               self.queued_wait = 0.0
             else:
               self.lane_change_state = LaneChangeState.off

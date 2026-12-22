@@ -16,6 +16,8 @@ from openpilot.common.realtime import Ratekeeper
 from openpilot.common.params import Params, UnknownKeyName
 from openpilot.common.filter_simple import MyMovingAverage
 from openpilot.system.hardware import PC, TICI
+from openpilot.system.timezone_helper import apply_timezone
+from openpilot.system.zone_file import LOCALTIME_PATH
 from openpilot.selfdrive.navd.helpers import Coordinate
 from openpilot.common.constants import CV
 from openpilot.common.gps import get_gps_location_service
@@ -160,6 +162,9 @@ def atc_city_turn_speed(angle_deg, turn_speed, road_speed, approach_kph):
     target = min(target, road_speed)
   return max(turn_speed, target)
 SCHOOL_ZONE_GAS_OVERRIDE_TIMEOUT_S = 3.0
+
+
+_NOT_READ = object()
 
 
 class CarrotServ:
@@ -323,7 +328,25 @@ class CarrotServ:
     # 规则：main_ko -> 韩语；main_zh-CHS -> 中文；其他 -> 英文
     self.lang = "en"
 
+    self._params_stamp = None
+    self._params_refresh_at = 0.
     self.update_params()
+
+  def _refresh_params(self):
+    # Params replaces files by rename. Watch the directory, including removals
+    # and prefix changes, and periodically catch any in-place edits as well.
+    try:
+      directory = os.stat(self.params.get_param_path())
+    except (AttributeError, OSError):
+      self._params_stamp = None
+      self.update_params()
+      return
+    stamp = (directory.st_dev, directory.st_ino, directory.st_mtime_ns)
+    now = time.monotonic()
+    if stamp != self._params_stamp or now >= self._params_refresh_at:
+      self.update_params()
+      self._params_stamp = stamp
+      self._params_refresh_at = now + 0.5
 
   def update_params(self):
     self.autoNaviSpeedBumpSpeed = float(self.params.get_int("AutoNaviSpeedBumpSpeed"))
@@ -1352,7 +1375,16 @@ class CarrotServ:
     if not next_changed:
       self.xDistToTurnNext = old_next_dist
 
-  def _update_carrot_navi(self, sm):
+  def read_carrot_navi(self, sm):
+    # A live message can span many 20 Hz ticks. Only reuse the decoded
+    # snapshot while its source is valid, never just because a route ID matches.
+    if not sm.alive['carrotNavi'] or not sm.valid['carrotNavi']:
+      return None
+    if not sm.updated['carrotNavi']:
+      return self.carrot_navi_control
+    return parse_carrot_navi_control(sm['carrotNavi'])
+
+  def _update_carrot_navi(self, sm, navi=_NOT_READ):
     service_active = sm.alive['carrotNavi'] and sm.valid['carrotNavi']
     if service_active and not sm.updated['carrotNavi']:
       if self.carrot_navi_active and self.carrot_navi_has_control:
@@ -1360,7 +1392,8 @@ class CarrotServ:
         self.active_sdi_count = self.active_sdi_count_max
       return self.carrot_navi_active and self.carrot_navi_has_control
 
-    navi = parse_carrot_navi_control(sm['carrotNavi']) if service_active else None
+    if navi is _NOT_READ:
+      navi = self.read_carrot_navi(sm)
     was_active = self.carrot_navi_active
     self.carrot_navi_active = navi is not None
     if navi is None:
@@ -1921,11 +1954,14 @@ class CarrotServ:
         self.xSpdDist = distance
         self.xSpdType = xSpdType
 
-  def update_navi(self, remote_ip, sm, pm, vturn_speed, coords, distances, route_speed, gps_service):
+  def update_navi(self, remote_ip, sm, pm, vturn_speed, coords, distances, route_speed, gps_service, *, carrot_navi=_NOT_READ):
 
     self.debugText = ""
-    self.update_params()
-    carrot_navi_active = self._update_carrot_navi(sm)
+    self._refresh_params()
+    if carrot_navi is _NOT_READ:
+      carrot_navi_active = self._update_carrot_navi(sm)
+    else:
+      carrot_navi_active = self._update_carrot_navi(sm, carrot_navi)
     if sm.alive['carState'] and sm.alive['selfdriveState']:
       CS = sm['carState']
       v_ego = CS.vEgo
@@ -2295,52 +2331,18 @@ class CarrotServ:
 
     pm.send('navInstructionCarrot', inst)
 
-  def _update_system_time(self, epoch_time_remote, timezone_remote):
-    epoch_time = int(time.time())
-    if epoch_time_remote > 0:
-      epoch_time_offset = epoch_time_remote - epoch_time
-      print(f"epoch_time_offset = {epoch_time_offset}")
-      if abs(epoch_time_offset) > 60:
-        os.system(f"sudo timedatectl set-timezone {timezone_remote}")
-        formatted_time = time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(epoch_time_remote))
-        print(f"Setting system time to: {formatted_time}")
-        os.system(f'sudo date -s "{formatted_time}"')
-
   def set_time(self, epoch_time, timezone):
     import datetime
     new_time = datetime.datetime.utcfromtimestamp(epoch_time)
-    localtime_path = "/data/etc/localtime"
-
-    no_timezone = False
-    try:
-      if os.path.getsize(localtime_path) == 0:
-        no_timezone = True
-    except (FileNotFoundError, OSError):
-      no_timezone = True
-
     diff = datetime.datetime.utcnow() - new_time
-    if abs(diff) < datetime.timedelta(seconds=10) and not no_timezone:
-      #print(f"Time diff too small: {diff}")
+    close = abs(diff) < datetime.timedelta(seconds=10)
+    if close and not LOCALTIME_PATH.is_symlink() and LOCALTIME_PATH.is_file() and LOCALTIME_PATH.stat().st_size:
       return
 
-    print(f"Setting time to {new_time}, diff={diff}")
-    zoneinfo_path = f"/usr/share/zoneinfo/{timezone}"
-    if os.path.exists(localtime_path) or os.path.islink(localtime_path):
-        try:
-            subprocess.run(["sudo", "rm", "-f", localtime_path], check=True)
-            print(f"Removed existing file or link: {localtime_path}")
-        except subprocess.CalledProcessError as e:
-            print(f"Error removing {localtime_path}: {e}")
-            return
-    try:
-        subprocess.run(["sudo", "ln", "-s", zoneinfo_path, localtime_path], check=True)
-        print(f"Timezone successfully set to: {timezone}")
-        # 앱이 보낸 타임존은 최고 우선순위로 기록 -> timed.py의 wifi/gps 추정이 덮어쓰지 않음
-        self.params.put("TimezoneName", timezone)
-        self.params.put("TimezoneSource", "app")
-    except subprocess.CalledProcessError as e:
-        print(f"Failed to set timezone to {timezone}: {e}")
-
+    if not apply_timezone(timezone, "app", self.params):
+      return
+    if close:
+      return
 
     try:
       subprocess.run(f"TZ=UTC date -s '{new_time}'", shell=True, check=True)
@@ -2369,8 +2371,6 @@ class CarrotServ:
 
         if not PC:
           self.set_time(int(epoch), timezone_remote)
-
-      #self._update_system_time(int(json.get("epochTime")), timezone_remote)
 
     if "carrotCmd" in json:
       #print(json.get("carrotCmd"), json.get("carrotArg"))

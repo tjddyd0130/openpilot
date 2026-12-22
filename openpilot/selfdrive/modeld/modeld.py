@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import os
+from functools import partial
 os.environ['GMMU'] = '0' # for usbgpu fast loading, noop for qcom
 from tinygrad.tensor import Tensor
 import time
@@ -30,6 +31,7 @@ from openpilot.selfdrive.modeld.fill_model_msg import fill_model_msg, fill_drivi
 from openpilot.common.file_chunker import open_file_chunked
 from openpilot.selfdrive.modeld.camera_sync import FrameMeta
 from openpilot.selfdrive.modeld.camera_gap import CameraGapTrace
+from openpilot.selfdrive.modeld.parallax import policy as parallax
 from openpilot.selfdrive.modeld.constants import ModelConstants, Plan
 from openpilot.selfdrive.navigation.map_client import MapInput
 from openpilot.selfdrive.modeld.signal_shadow import ShadowClient
@@ -384,8 +386,17 @@ def main(demo=False):
 
   # messaging
   pm = PubMaster(["modelV2", "drivingModelData", "cameraOdometry"])
+  parallax_enabled = parallax.prepare(cloudlog)
+  if parallax_enabled:
+    from openpilot.selfdrive.modeld.parallax.sensors import Sensors
+    from openpilot.selfdrive.modeld.jetlink.noo_readout import apply_readout
+    from openpilot.selfdrive.modeld.lane_assist import LaneAssist, Switch as LaneAssistSwitch
+    px_sensors = Sensors(messaging, cloudlog)
+    lane_assist = LaneAssist()
+    lane_switch = LaneAssistSwitch(params)
+  extra_services = ["controlsState"] if parallax_enabled else []
   sm = SubMaster(["deviceState", "carState", "roadCameraState", "liveCalibration", "driverMonitoringState", "carControl",
-                  "selfdriveState", "livePose", "liveDelay", "carrotMan", "radarState", "navInstructionCarrot", "navRoute"])
+                  "selfdriveState", "livePose", "liveDelay", "carrotMan", "radarState", "navInstructionCarrot", "navRoute", *extra_services])
 
   publish_state = PublishState()
   params = Params()
@@ -398,7 +409,7 @@ def main(demo=False):
 
   model_transform_main = np.zeros((3, 3), dtype=np.float32)
   model_transform_extra = np.zeros((3, 3), dtype=np.float32)
-  live_calib_seen = False
+  live_calib_seen = calib_done = False
   buf_main, buf_extra = None, None
   meta_main = FrameMeta()
   meta_extra = FrameMeta()
@@ -519,6 +530,19 @@ def main(demo=False):
     inputs.update(nav_input.update(model, sm, v_ego))
 
     inference_started = time.monotonic()
+    if parallax_enabled:
+      px_mode = params.get_int('CarrotCruiseMode')
+      px_calibrated = use_extra_client and calib_done and not prepare_only
+      if hasattr(model, 'parallax_input'):
+        model.noo_motion = None
+        if parallax.valid_input(1, sm, meta_main, meta_extra, px_calibrated, inference_started):
+          model.noo_motion = (meta_main.frame_id, meta_main.timestamp_eof, parallax.motion_speed(sm['carState']),
+                              sm['controlsState'].curvature)
+        sample = parallax.request(px_mode, sm, meta_main, meta_extra, px_calibrated, inference_started)
+        audio = px_sensors.read_audio(active=sample is not None, defer=getattr(model, 'active', False))
+        model.parallax_input = None
+        if sample is not None:
+          model.parallax_input = partial(px_sensors.prepare, sample, buf_extra, dc.ecam.intrinsics, device_from_calib_euler, audio)
     mt1 = time.perf_counter()
     camera_age_at_run_ms = (inference_started - meta_main.timestamp_eof * 1e-9) * 1000
     inference_cpu_start = time.thread_time()
@@ -576,6 +600,22 @@ def main(demo=False):
         lat_delay_dynamic = sm["liveDelay"].lateralDelay + lat_smooth_seconds_dynamic
 
       action = get_action_from_model(model_output, prev_action, lat_action_t, long_action_t, v_ego, lat_smooth_seconds_dynamic, vEgoStopping)
+      if parallax_enabled:
+        parallax.publish(model_output, action, px_mode, sm, meta_main, meta_extra, px_calibrated, inference_started)
+        corrections = model_output.pop('_noo', None)
+        if corrections is not None:
+          apply_readout(action, corrections, modelv2_send.modelV2.nooReadout)
+        now = time.monotonic()
+        lane_assist.apply(action, model_output, sm, meta_main.frame_id,
+                          DH.lane_change_state != log.LaneChangeState.off, now, enabled=lane_switch.update(now))
+        if action.parallaxMode:
+          scene = model_output.pop('_parallax_scene', None)
+          modelv2_send.modelV2.parallaxHead = 'V4.2.8'
+          if scene is not None:
+            from openpilot.selfdrive.modeld.parallax.scene import publish_scene
+            publish_scene(modelv2_send.modelV2, scene)
+        else:
+          model_output.pop('_parallax_scene', None)
       prev_action = action
       fill_model_msg(modelv2_send, model_output, action,
                      publish_state, meta_main.frame_id, meta_extra.frame_id, frame_id,
@@ -716,6 +756,7 @@ def main(demo=False):
       postprocess_ms=(time.perf_counter() - mt2) * 1000,
       loop_ms=(time.monotonic() - loop_start) * 1000, thread_cpu_ms=(time.thread_time() - cpu_start) * 1000,
       dropped_frames=vipc_dropped_frames, published=int(model_output is not None),
+      **(getattr(getattr(model, 'warp', None), 'stage_timings', {}) if getattr(model, 'active', False) else {}),
     )
 
 

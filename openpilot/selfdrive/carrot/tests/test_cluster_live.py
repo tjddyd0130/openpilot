@@ -81,6 +81,32 @@ def test_live_deceleration_override_presents_navigation_origin(desired_source, e
   assert decorated.cruise_override_color_mode == expected_mode
 
 
+@pytest.mark.parametrize(("reason", "turn", "label", "mode"), (
+  ("atc", 1, "turn", 4), ("atc", 2, "turn", 4), ("atc", 3, "fork", 4), ("hda_atc", 4, "fork", 3),
+  ("hda_atc", 7, "uturn", 3), ("atc", 8, "atc", 4), ("atc2", 7, "atc2", 4),
+  ("vturn", 1, "vturn", 2), ("model", 3, "model", 2), ("route", 4, "route", 4),
+  ("hda_curve", 7, "curve", 3), ("hda_ramp", 1, "ramp", 3), ("turn:v", 3, "turn", 3),
+))
+def test_usb_hud_shows_only_fresh_winning_maneuver(monkeypatch, reason, turn, label, mode):
+  source = object.__new__(OpenpilotLiveSource)
+  source._max_lateral_accel = 3.0
+  source._energy_gauge_label = "fuel"
+  source._carrot_navi_media = None
+  source._current_carrot_navi = lambda _now: None
+  cm = SimpleNamespace(desiredSource=reason, desiredSpeed=42, xTurnInfo=turn, atcType="none")
+  source._service_data = lambda service: cm if service == "carrotMan" else None
+  source.sm = SimpleNamespace(recv_time={"carrotMan": 10.0})
+  state = replace(standby_state(), cruise_kph=80, cruise_display_state="engaged")
+  monkeypatch.setattr(cluster_live.time, "monotonic", lambda: 10.999)
+  hud = source._with_live_hud_state(state)
+  assert (hud.cruise_override_label, hud.cruise_override_color_mode, hud.cruise_override_kph) == (label, mode, 42)
+  monkeypatch.setattr(cluster_live.time, "monotonic", lambda: 11.0)
+  hud = source._with_live_hud_state(state)
+  assert hud.cruise_override_label is None and hud.cruise_override_kph is None
+  cm.desiredSource = "cam"
+  assert source._with_live_hud_state(state).cruise_override_label == "cam"
+
+
 def test_live_hud_reads_active_egpu_param(monkeypatch) -> None:
   source = object.__new__(OpenpilotLiveSource)
   source._max_lateral_accel = 3.0
@@ -189,6 +215,50 @@ def test_live_driving_mode_requires_alive_valid_longitudinal_plan(alive, valid, 
   decorated = source._with_live_hud_state(replace(standby_state(), driving_mode=2))
 
   assert decorated.driving_mode == expected
+
+
+def test_usb_carrot_status_uses_live_controls_even_without_plan():
+  from openpilot.selfdrive.car.parallax_auto import OFF, READY, REQUESTS
+
+  class SM(dict):
+    pass
+
+  source = object.__new__(OpenpilotLiveSource)
+  source._max_lateral_accel = 3.0
+  source._energy_gauge_label = "fuel"
+  source._carrot_navi_media = None
+  source._current_carrot_navi = lambda _now: None
+  cs = SimpleNamespace(parallaxAutoState=READY, carrotCruise=0, softHoldActive=False, brakeHoldActive=False)
+  actuators = SimpleNamespace(parallaxActive=True)
+  sm = source.sm = SM(carState=cs, carControl=SimpleNamespace(actuators=actuators))
+  sm.valid = dict.fromkeys(sm, True)
+  sm.alive = sm.valid.copy()
+
+  def color():
+    return source._with_live_hud_state(standby_state()).carrot_cruise_color
+
+  gray, green = (180, 180, 180, 230), (0, 255, 0, 230)
+  assert color() == gray
+  for section in REQUESTS:
+    cs.parallaxAutoState = section
+    assert color() == green
+    actuators.parallaxActive = False
+    assert color() == gray
+    actuators.parallaxActive = True
+    for flags in (sm.alive, sm.valid):
+      flags["carControl"] = False
+      assert color() == gray
+      flags["carControl"] = True
+      flags["carState"] = False
+      assert color() is None
+      flags["carState"] = True
+  cs.carrotCruise = 1
+  cs.parallaxAutoState = OFF
+  assert color() is None
+  cs.parallaxAutoState = 0
+  assert color() == green
+  cs.softHoldActive = True
+  assert color() is None
 
 
 def test_live_cluster_avoids_unused_gps_subscriptions_after_trace_removal() -> None:
