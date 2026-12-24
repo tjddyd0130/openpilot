@@ -3,10 +3,10 @@ name: Prebuilt device runtime
 # (rust/tools/prebuilt_build.sh) and publishes the binaries as the release
 # prebuilt-<commit>, which rust/tools/prebuilt.sh downloads on the device
 # instead of compiling. Started by pushing the commit to a prebuilt/* branch
-# of bin9208/openpilot-rust, before the commit goes to the device branch.
+# of tjddyd0130/openpilot (or to carrot-wip-tj-noo itself), before the commit goes to the device branch.
 on:
   push:
-    branches: ['prebuilt/**']
+    branches: ['prebuilt/**', 'carrot-wip-tj-noo']
 permissions:
   contents: write
 # One queue per prebuilt branch. GitHub keeps a branch's build cache to that
@@ -21,7 +21,7 @@ env:
 jobs:
   build:
     name: compile and publish
-    if: ${{ github.repository == 'bin9208/openpilot-rust' }}
+    if: ${{ github.repository == 'tjddyd0130/openpilot' }}
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 180
     steps:

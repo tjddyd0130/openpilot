@@ -2,7 +2,7 @@
 # Prebuilt runtime. GitHub's arm64 runner compiles a commit exactly as the
 # device would (prebuilt_build.sh, same SDK, settings and /data paths) and
 # publishes every binary on the release prebuilt-<commit> of
-# bin9208/openpilot-rust, with a manifest of their SHA-256 sums. A device
+# tjddyd0130/openpilot, with a manifest of their SHA-256 sums. A device
 # downloads only the binaries that differ from the ones it has, checks each
 # against the manifest and installs them instead of compiling. When there is
 # no prebuilt for the commit, no network, or anything does not match,
@@ -19,7 +19,7 @@
 set -uo pipefail
 here=$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P) || exit 1
 source "$here/device_env.sh" || exit 1
-base=${CARROT_PREBUILT_URL:-https://github.com/bin9208/openpilot-rust/releases/download}
+base=${CARROT_PREBUILT_URL:-https://github.com/tjddyd0130/openpilot/releases/download}
 
 uptime_s() { cut -d. -f1 /proc/uptime; }
 digest() { sha256sum "$1" 2>/dev/null | cut -d' ' -f1; }
