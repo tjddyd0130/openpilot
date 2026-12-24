@@ -7,6 +7,7 @@ use openpilot_jetlink::{
         config::Mode as TransportMode,
     },
     owner::{GadgetOwner, Server},
+    parked_release::{self, ParkedRelease},
     Error,
 };
 use openpilot_params::Params;
@@ -173,6 +174,17 @@ impl Link {
         self.stop_inference()?;
         self.cable = None;
         Ok(())
+    }
+    /// Whether the peer is an Android phone, and whether a model is loading.
+    fn phone_and_busy(&self) -> (bool, bool) {
+        let Ok(status) = self.status.lock() else {
+            return (false, false);
+        };
+        (
+            openpilot_jetlink::peer::classify(&status["peer"], "usb")
+                == Some(openpilot_jetlink::peer::Kind::Android),
+            matches!(status["state"].as_str(), Some("loading" | "updating")),
+        )
     }
 }
 fn publish_link(
@@ -385,6 +397,8 @@ fn run() -> Result<(), EntryError> {
     let mut failed = false;
     let mut failure_detail = String::new();
     let mut last_loss: Option<(String, serde_json::Value)> = None;
+    let mut parked_release = ParkedRelease::default();
+    let mut released = false;
     let mut count = 0;
     openpilot_jetlink::diag::log(
         Some(&cache),
@@ -413,6 +427,41 @@ fn run() -> Result<(), EntryError> {
         let attached = openpilot_jetlink::physical::device_attached(transport_mode);
         if !attached {
             last_loss = None;
+        }
+        // Parked for a while: let the phone sleep although its cable stays in.
+        let (phone, busy) = link.as_ref().map_or((false, false), Link::phone_and_busy);
+        let release = parked_release.step(
+            Instant::now(),
+            parked_release::Observation {
+                parked: openpilot_jetlink::client::parked(),
+                attached,
+                phone,
+                busy,
+            },
+        );
+        if release != released {
+            openpilot_jetlink::diag::log(
+                Some(&cache),
+                if release {
+                    "parked: releasing the phone's USB link until the car starts"
+                } else {
+                    "phone's USB link allowed again (car started or cable detached)"
+                },
+            );
+            released = release;
+            // Neither the release nor the return is a failed session.
+            last_loss = None;
+            failed = false;
+            usb_probes = 0;
+            grace = Duration::from_secs(5);
+            reconnect_at = Instant::now();
+        }
+        if release && owner.enabled() {
+            let current = link
+                .as_mut()
+                .ok_or(Error::Contract("owned Jetlink session missing"))?;
+            owner.disable(|| current.teardown())?;
+            link = None;
         }
         let lost = link
             .as_ref()
@@ -507,7 +556,7 @@ fn run() -> Result<(), EntryError> {
             reconnect_at = Instant::now() + Duration::from_secs(5);
             failed = false;
         }
-        let result = if attached && !failed && Instant::now() >= reconnect_at {
+        let result = if attached && !release && !failed && Instant::now() >= reconnect_at {
             if owner.enabled() {
                 if let Some(link) = &mut link {
                     if link.server.is_none() {

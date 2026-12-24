@@ -15,6 +15,7 @@ pub mod noo_v8;
 pub mod owner;
 pub mod parallax_wire;
 pub mod park;
+pub mod parked_release;
 pub mod peer;
 pub mod phase;
 pub mod physical;

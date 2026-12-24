@@ -94,7 +94,8 @@ struct AppSelection {
     /// this session; changing it while parked triggers a reconnect.
     orin_key: Option<String>,
 }
-fn parked() -> bool {
+/// Offroad by the Params files; false when they cannot be read.
+pub fn parked() -> bool {
     let read = |name: &str| std::fs::read_to_string(format!("/data/params/d/{name}"));
     read("IsOffroad").is_ok_and(|value| value.trim() == "1")
         && !read("IsOnroad").is_ok_and(|value| value.trim() == "1")
