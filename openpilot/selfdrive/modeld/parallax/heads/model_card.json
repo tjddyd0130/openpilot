@@ -1,12 +1,14 @@
 {
-  "name": "V4.2.8",
-  "id": "9c1e92c95abb",
-  "date": "2026-12-21",
-  "summary": "V4.2.6 plus 75 of your new highway takeovers (steer, brake, gas presses)",
+  "name": "V4.2.14",
+  "id": "9d7d0728e778",
+  "date": "2026-12-23",
+  "summary": "Reads the map also in parking lots and without a destination",
   "sections": [
     {
       "title": "watch for",
       "items": [
+        "May change lanes or turn by itself",
+        "Takes the exit from a wrong lane",
         "Highway lane wander",
         "Still does not stop for walkers"
       ]

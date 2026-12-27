@@ -110,9 +110,11 @@ class ParallaxRunner:
     self.last_reverse = None  # the last forecast's Forecast.reverse, held with the controls
     self.last_scene = None  # the last forecast's Forecast.scene, held with the controls
     self.held = 0
+    self.nav = None  # the map input of the next forecast (navinput.encode), None = no map
 
   def reset(self):
     self.context.reset()
+    self.nav = None
     self.last_action = None
     self.last_plan = None
     self.last_distance_plan = None
@@ -184,6 +186,8 @@ class ParallaxRunner:
     kw = {}
     if audio is not None and getattr(self.heads, 'has_audio', False):
       kw['audio'] = audio
+    if self.nav is not None and getattr(self.heads, 'has_nav', False):
+      kw['nav'] = self.nav
     if getattr(self.heads, 'past', 0) and getattr(self.context, 'past_inputs', None) is not None:
       kw['past'] = self.context.past_inputs   # rich memory: the past grids and their validity
     if getattr(self.heads, 'lamp_hist', 0) and getattr(self.context, 'lamp_inputs', None) is not None:
@@ -191,6 +195,10 @@ class ParallaxRunner:
     if getattr(self.heads, 'side', None) is not None:
       # side view: the tokens prepare_side made for each slot frame (black strips where a slot frame has none)
       kw['side_tokens'], kw['delta'] = self.context.side_inputs
+      if getattr(self.heads, 'has_side_net', False):
+        kw['side_answer'] = self.context.side_answer
+      if getattr(self.heads, 'has_cabin', False):
+        kw['cabin'] = self.context.cabin_inputs
       if getattr(self.heads, 'dcam', None) is not None:
         kw['dcam_tokens'] = self.context.dcam_inputs
     prediction = self.heads.predict(*inputs, **kw)
